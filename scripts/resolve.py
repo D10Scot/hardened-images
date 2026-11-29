@@ -55,6 +55,9 @@ def main() -> None:
     names = {s.name for s in df.stages if s.name}
     refs = [(s.line, s.image, "final" if s is df.stages[-1] else "build") for s in df.stages if s.image not in names]
     refs += [(ln, r, "copy") for ln, r in hlib.copy_from_images(df)]
+    refs += [(ln, r, "mount") for ln, r in hlib.mount_from_images(df)]
+    for ln, src, why in hlib.add_remote_unpinned(df):
+        die(f"Dockerfile:{ln} ADD {src}: {why}")
     for ln, ref, role in refs:
         if not FULL_REF.match(ref):
             die(f"Dockerfile:{ln} base is not tag@sha256 pinned: {ref!r}")

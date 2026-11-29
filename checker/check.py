@@ -113,6 +113,11 @@ class Checker:
         for ln, ref in hlib.copy_from_images(df):
             if not hlib.DIGEST_RE.search(ref):
                 self.add("C02", "Dockerfile", ln, f"COPY --from not digest-pinned: {ref}")
+        for ln, ref in hlib.mount_from_images(df):
+            if not hlib.DIGEST_RE.search(ref):
+                self.add("C02", "Dockerfile", ln, f"RUN --mount from= not digest-pinned: {ref}")
+        for ln, src, why in hlib.add_remote_unpinned(df):
+            self.add("C02", "Dockerfile", ln, f"ADD {src}: {why}")
         if df.stages:
             fin = df.stages[-1]
             if not fin.image.startswith("dhi.io/"):
@@ -238,7 +243,7 @@ class Checker:
             ln, u = user
             if not re.fullmatch(r"\d+:\d+", u):
                 self.add("C06", "Dockerfile", ln, f"USER must be numeric UID:GID, got {u!r}")
-            elif u.split(":")[0] == "0":
+            elif int(u.split(":")[0]) == 0:
                 self.add("C06", "Dockerfile", ln, "USER is root (UID 0)")
             elif self.hardening.get("user") and u != str(self.hardening["user"]):
                 self.add("C06", "Dockerfile", ln, f"USER {u} != hardening.yaml user {self.hardening['user']}")
@@ -257,6 +262,8 @@ class Checker:
             self.add("C07", f, 1, f"mode must be S, R or W, got {h.get('mode')!r}")
         if not re.fullmatch(r"\d+:\d+", str(h.get("user", ""))):
             self.add("C07", f, 1, "user must be numeric UID:GID")
+        elif int(str(h["user"]).split(":")[0]) == 0:
+            self.add("C07", f, 1, f"user {h['user']} is root (UID 0)")
         if not isinstance(h.get("read_only"), bool):
             self.add("C07", f, 1, "read_only must be a boolean")
         elif h["read_only"] is False and not h.get("read_only_reason"):

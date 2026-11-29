@@ -90,6 +90,68 @@ def copy_from_images(df: Dockerfile) -> list[tuple[int, str]]:
     return out
 
 
+def _is_image_ref(x: str, names: set[str]) -> bool:
+    return bool(x) and x not in names and not x.isdigit() and x != "scratch"
+
+
+def mount_from_images(df: Dockerfile) -> list[tuple[int, str]]:
+    """RUN --mount=...,from=<x> where x is an image ref (flags are only read before the command)."""
+    names = {s.name for s in df.stages if s.name}
+    out = []
+    for ins in df.instrs:
+        if ins.op != "RUN":
+            continue
+        for tok in ins.args.split():
+            if not tok.startswith("--"):
+                break
+            if not tok.startswith("--mount="):
+                continue
+            for kv in tok[len("--mount="):].split(","):
+                k, _, v = kv.partition("=")
+                if k.strip() == "from" and _is_image_ref(v.strip("\"'"), names):
+                    out.append((ins.line, v.strip("\"'")))
+    return out
+
+
+ADD_REMOTE_RE = re.compile(r"^(https?://|git://|git@|ssh://|ftp://)", re.I)
+CHECKSUM_RE = re.compile(r"^--checksum=sha256:[0-9a-f]{64}$")
+
+
+def _add_tokens(args: str) -> list[str]:
+    a = args.strip()
+    if a.startswith("["):
+        try:
+            import json
+
+            return [str(x) for x in json.loads(a)]
+        except ValueError:
+            pass
+    return a.split()
+
+
+def add_remote_unpinned(df: Dockerfile) -> list[tuple[int, str, str]]:
+    """ADD of a remote URL without an integrity pin: (line, source, why).
+
+    HTTP(S) archives need `--checksum=sha256:<64hex>`; git URLs need a `#<40hex>` commit fragment."""
+    out = []
+    for ins in df.instrs:
+        if ins.op != "ADD":
+            continue
+        toks = _add_tokens(ins.args)
+        flags = [t for t in toks if t.startswith("--")]
+        srcs = [t for t in toks if not t.startswith("--")][:-1]
+        for s in srcs:
+            if not ADD_REMOTE_RE.match(s):
+                continue
+            base = s.split("#", 1)[0].split("?", 1)[0]
+            if s.lower().startswith(("git://", "git@", "ssh://")) or base.lower().endswith(".git"):
+                if not re.search(r"#[0-9a-f]{40}(:|$)", s):
+                    out.append((ins.line, s, "git source is not pinned to a 40-hex commit (`#<sha>`)"))
+            elif not any(CHECKSUM_RE.match(f) for f in flags):
+                out.append((ins.line, s, "remote ADD has no `--checksum=sha256:<64hex>`"))
+    return out
+
+
 def arg_default(df: Dockerfile, name: str) -> str | None:
     for ins in df.instrs:
         if ins.op == "ARG":

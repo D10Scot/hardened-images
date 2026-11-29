@@ -67,9 +67,16 @@ jobs:
         with:
           path: src
           persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
+          repository: D10Scot/hardened-images
           ref: ${{ job.workflow_sha }}
           path: central
           persist-credentials: false
@@ -105,9 +112,16 @@ jobs:
         with:
           path: src
           persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
+          repository: D10Scot/hardened-images
           ref: ${{ job.workflow_sha }}
           path: central
           persist-credentials: false
@@ -158,9 +172,16 @@ jobs:
         with:
           path: src
           persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
+          repository: D10Scot/hardened-images
           ref: ${{ job.workflow_sha }}
           path: central
           persist-credentials: false
@@ -214,9 +235,16 @@ jobs:
         with:
           path: src
           persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
+          repository: D10Scot/hardened-images
           ref: ${{ job.workflow_sha }}
           path: central
           persist-credentials: false
@@ -324,9 +352,16 @@ jobs:
         with:
           path: src
           persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
+          repository: D10Scot/hardened-images
           ref: ${{ job.workflow_sha }}
           path: central
           persist-credentials: false

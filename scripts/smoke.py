@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -79,10 +80,35 @@ def probe(ready: dict, timeout: int, name: str) -> str | None:
 
 def inspect_assert(h: dict, name: str) -> list[str]:
     info = json.loads(subprocess.run(["docker", "inspect", name], capture_output=True, text=True, check=True).stdout)[0]
+    errs = assert_info(h, info)
+    errs += proc_uid_errors(info)
+    return errs
+
+
+def proc_uid_errors(info: dict) -> list[str]:
+    """Best effort on a Linux host: the running process's real/effective UID from /proc must not be 0."""
+    pid = (info.get("State") or {}).get("Pid")
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except (OSError, TypeError):
+        print("smoke: note: /proc/<pid>/status not readable here; UID asserted from docker inspect only")
+        return []
+    m = re.search(r"^Uid:\s+(\d+)\s+(\d+)", status, re.M)
+    if not m:
+        return ["could not parse Uid from /proc status"]
+    if 0 in (int(m.group(1)), int(m.group(2))):
+        return [f"container process runs as UID {m.group(1)}/{m.group(2)} (root)"]
+    return []
+
+
+def assert_info(h: dict, info: dict) -> list[str]:
     hc, cfg = info["HostConfig"], info["Config"]
     errs = []
-    if cfg.get("User") != h["user"]:
+    user = str(cfg.get("User") or "")
+    if user != str(h["user"]):
         errs.append(f"effective User {cfg.get('User')!r} != declared {h['user']!r}")
+    if not re.fullmatch(r"\d+(:\d+)?", user) or int(user.split(":")[0]) == 0:
+        errs.append(f"effective User {user!r} is root or not numeric (UID must be non-zero)")
     if bool(hc.get("ReadonlyRootfs")) != bool(h.get("read_only", True)):
         errs.append(f"ReadonlyRootfs={hc.get('ReadonlyRootfs')} but hardening.yaml read_only={h.get('read_only', True)}")
     if sorted(hc.get("CapDrop") or []) != ["ALL"]:

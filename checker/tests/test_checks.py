@@ -30,6 +30,11 @@ def sub(path: Path, old: str, new: str, count: int = 1) -> None:
     path.write_text(t.replace(old, new, count))
 
 
+def _ignore_pair(r: Path, expires: str) -> None:
+    (r / ".trivyignore.yaml").write_text(f"vulnerabilities:\n  - {{id: CVE-2026-1, statement: x, expired_at: {expires}}}\n")
+    (r / ".grype.yaml").write_text("ignore:\n  - {vulnerability: CVE-2026-1, reason: x}\n")
+
+
 # name -> (check id, expected message fragment, mutation(repo_path))
 MUTATIONS = {
     "C01_readme_missing": ("C01", "required file missing: README.md", lambda r: (r / "README.md").unlink()),
@@ -37,6 +42,10 @@ MUTATIONS = {
     "C02_from_tag_only": ("C02", "FROM not digest-pinned", lambda r: sub(r / "Dockerfile", "dhi.io/static:20250419@sha256:a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c", "dhi.io/static:20250419")),
     "C02_syntax_frontend_unpinned": ("C02", "syntax= frontend not digest-pinned", lambda r: sub(r / "Dockerfile", "docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183", "docker/dockerfile:1")),
     "C02_final_stage_non_dhi": ("C02", "final stage is not a dhi.io image", lambda r: sub(r / "Dockerfile", "FROM dhi.io/static:20250419@", "FROM docker.io/library/busybox:1@")),
+    "C02_mount_from_tag_only": ("C02", "RUN --mount from= not digest-pinned", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nRUN --mount=type=bind,from=alpine:latest,target=/a cp /a/bin/busybox /tmp/bb\n")),
+    "C02_add_url_without_checksum": ("C02", "remote ADD has no `--checksum=sha256:<64hex>`", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nADD https://example.com/tool.tar.gz /tmp/\n")),
+    "C02_add_git_unpinned": ("C02", "git source is not pinned to a 40-hex commit", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nADD https://github.com/traefik/whoami.git#v1.11.0 /tmp/w\n")),
+    "C02_final_stage_dev_variant": ("C02", "final stage uses a -dev variant", lambda r: sub(r / "Dockerfile", "FROM dhi.io/static:20250419@", "FROM dhi.io/static:20250419-dev@")),
     "C03_action_unpinned": ("C03", "not pinned to a 40-hex SHA", lambda r: sub(r / ".github/workflows/lint.yml", "@" + "0" * 40 + "  # v0.0.0", "@main")),
     "C03_action_sha_without_version_comment": ("C03", "not pinned to a 40-hex SHA with a `# vX.Y.Z` comment", lambda r: sub(r / ".github/workflows/lint.yml", "  # v0.0.0", "")),
     "C04_renovate_automerge_true": ("C04", "automerge: true outside the preset", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "packageRules": [{"matchManagers": ["github-actions"], "automerge": True}]}))),
@@ -48,8 +57,10 @@ MUTATIONS = {
     "C05_main_job_gains_extra_permission": ("C05", "differs from the canonical template", lambda r: sub(r / ".github/workflows/build.yml", "      artifact-metadata: write", "      artifact-metadata: write\n      issues: write")),
     "C06_run_in_final_stage": ("C06", "RUN in the final stage", lambda r: sub(r / "Dockerfile", "USER 65532:65532", "RUN true\nUSER 65532:65532")),
     "C06_user_root": ("C06", "USER is root", lambda r: sub(r / "Dockerfile", "USER 65532:65532", "USER 0:0")),
+    "C06_user_root_leading_zeros": ("C06", "USER is root", lambda r: sub(r / "Dockerfile", "USER 65532:65532", "USER 000:0")),
     "C06_user_by_name": ("C06", "USER must be numeric", lambda r: sub(r / "Dockerfile", "USER 65532:65532", "USER nonroot")),
     "C06_privileged_port": ("C06", "below 1024", lambda r: sub(r / "Dockerfile", "EXPOSE 8080", "EXPOSE 80")),
+    "C07_user_root_leading_zeros": ("C07", "is root (UID 0)", lambda r: sub(r / "hardening.yaml", 'user: "65532:65532"', 'user: "000:0"')),
     "C07_cap_add_without_reason": ("C07", "cap_add entry needs cap and reason", lambda r: sub(r / "hardening.yaml", "cap_add: []", "cap_add:\n  - {cap: NET_ADMIN}")),
     "C07_read_only_false_without_reason": ("C07", "read_only: false requires read_only_reason", lambda r: sub(r / "hardening.yaml", "read_only: true", "read_only: false")),
     "C07_exception_expired": ("C07", "expired on 2026-01-01", lambda r: sub(r / "hardening.yaml", "exceptions: []", "exceptions:\n  - {rule: 'fs:/bin/sh', reason: x, expires: 2026-01-01}")),
@@ -60,6 +71,7 @@ MUTATIONS = {
     "C09_trivy_entry_expired": ("C09", "exception expired on 2026-01-01", lambda r: ((r / ".trivyignore.yaml").write_text("vulnerabilities:\n  - {id: CVE-2026-1, statement: x, expired_at: 2026-01-01}\n"), (r / ".grype.yaml").write_text("ignore:\n  - {vulnerability: CVE-2026-1, reason: x}\n"))),
     "C09_trivy_entry_without_expiry": ("C09", "missing or invalid `expired_at`", lambda r: ((r / ".trivyignore.yaml").write_text("vulnerabilities:\n  - {id: CVE-2026-1, statement: x}\n"), (r / ".grype.yaml").write_text("ignore:\n  - {vulnerability: CVE-2026-1, reason: x}\n"))),
     "C09_grype_id_not_in_trivy": ("C09", "Grype ids and Trivy ids differ", lambda r: (r / ".grype.yaml").write_text("ignore:\n  - {vulnerability: CVE-2026-9, reason: x}\n")),
+    "C09_trivy_expiry_beyond_90_days": ("C09", "more than 90 days after the last change", lambda r: _ignore_pair(r, "2027-02-28")),
     "C10_verify_block_wrong_repo": ("C10", "generated identity block", lambda r: sub(r / "docs/VERIFY.md", "--certificate-github-workflow-repository D10Scot/hardened-images", "--certificate-github-workflow-repository D10Scot/other")),
     "C10_slsa_claim_unqualified": ("C10", "claim must be", lambda r: sub(r / "docs/SLSA.md", "Designed for L3, not observed:", "SLSA Build L3 reached:")),
     "C11_deviation_without_exception": ("C11", "do not match hardening.yaml exceptions", lambda r: sub(r / "docs/known-defects.md", "## Deviations from STANDARD.md\n\n" + "| ID | Defect | Evidence (file:line or run URL) | Impact | Status | Since |\n| --- | --- | --- | --- | --- | --- |\n", "## Deviations from STANDARD.md\n\n| ID | Defect | Evidence (file:line or run URL) | Impact | Status | Since |\n| --- | --- | --- | --- | --- | --- |\n| fs:/bin/sh | x | y | z | open | 2026-11-29 |\n")),
@@ -102,6 +114,22 @@ class Mutations(unittest.TestCase):
 
 for _n in MUTATIONS:
     setattr(Mutations, f"test_{_n}", _make(_n))
+
+
+class Boundaries(unittest.TestCase):
+    def test_ninety_days_is_allowed_ninety_one_is_not(self):
+        """Pins the cap itself: neutralising `> 90` (to > 9000 or removing it) reddens the 91-day case,
+        and tightening it reddens the 90-day case."""
+        for expires, want in (("2027-02-27", False), ("2027-02-28", True)):
+            with tempfile.TemporaryDirectory() as d:
+                tmp = Path(d) / "f"
+                shutil.copytree(FIXTURE, tmp)
+                _ignore_pair(tmp, expires)
+                hits = [x for x in run_checker(tmp) if x["id"] == "C09" and "90 days" in x["message"]]
+                self.assertEqual(bool(hits), want, f"{expires}: {[x['message'] for x in run_checker(tmp)]}")
+
+    def test_dev_final_stage_only_flagged_for_dev(self):
+        self.assertEqual([x for x in run_checker(FIXTURE) if "-dev" in x["message"]], [])
 
 
 class Coverage(unittest.TestCase):

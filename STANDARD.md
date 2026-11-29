@@ -230,7 +230,7 @@ standard.
 It runs hadolint (with the central `.hadolint.yaml`), actionlint, zizmor (online audits
 on, with a plain output format so findings fail the job), gitleaks over full history,
 and the conformance checker (section 13). Each tool runs as a digest-pinned container
-or a pinned action. It has a `result` aggregate job.
+(never a tool fetched or built at run time from a mutable tag, so `zizmor-action` and `rhysd/actionlint` are not used). It has a `result` aggregate job.
 
 `rescan-image.yml` takes the input `image` and the same DHI secrets. Its jobs are:
 
@@ -781,11 +781,11 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | ID | Check | Offline/online |
 | --- | --- | --- |
 | C01 | Every required file in 12.1 exists, and the README contains the mode, the SLSA claim line and the image reference. | off |
-| C02 | Every `FROM` and `COPY --from=<image>` has `@sha256:<64hex>`. The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. | off |
+| C02 | Every `FROM`, `COPY --from=<image>` and `RUN --mount=...from=<image>` has `@sha256:<64hex>`, and every remote `ADD` has `--checksum=sha256:<64hex>` (git URLs: `#<40hex>`). The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. | off |
 | C03 | Every `uses:` is a 40-hex SHA with a `# vX.Y.Z` comment. Central reusable-workflow SHAs are reachable from `D10Scot/hardened-images` `main` (compare API: `status` is `behind` or `identical`). | off / **on** |
 | C04 | `renovate.json` extends the preset at a tag and does not loosen it: no `automerge: true` outside the preset's rules, no `minimumReleaseAge` below 7 days, no `minimumReleaseAgeBehaviour` override. | off |
 | C05 | The callers match the canonical templates (12.2): `permissions: {}` at top level, exact per-job permission sets, no `secrets: inherit`, no `paths`/`paths-ignore` on required workflows, `pr` and `main` guarded exactly as in the template, `pr` calling `build-image.yml` and `main` calling `publish-image.yml` at the **same** SHA. | off |
-| C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` and not 0, and its `EXPOSE` ports are ≥ 1024. | off |
+| C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` whose UID is not 0 (compared as an integer, so `000:0` is root), and its `EXPOSE` ports are ≥ 1024. | off |
 | C07 | `hardening.yaml` matches the schema. Every `cap_add` and exception has a `reason`. `read_only: false` has a reason. Every `egress.build` host and every `build_bases` entry with `verify: none` has a reason. Exceptions have an unexpired `expires`. | off |
 | C08 | Every `ARG *_VERSION` has a `# renovate:` annotation on the line above. In Mode S, `APP_COMMIT` is present and 40 hex. There are no version-like literals in `RUN` `curl`/`git clone` URLs. | off |
 | C09 | Ignore files: every Trivy entry has `statement` and `expired_at`, is not expired, and expires at most 90 days after its last change (via `git log`). The Grype id set equals the Trivy id set, and every Grype rule has a `reason`. | off |
@@ -841,8 +841,9 @@ These replace assumptions above where they conflict.
   `fixture / scan`). A plain job reports under its `name:`. The central required check is `ci / result` (job `name:`),
   GitHub Actions app id 15368. Image repos' `pr / result` and `lint / result` follow the same rule but are not yet observed.
 - **Central checkout inside a reusable workflow.** `job.workflow_repository` and `job.workflow_sha` exist in the job context
-  of reusable-workflow jobs (same-repo call observed). The workflows use them to check out the central scripts at the exact
-  workflow commit. The cross-repo case is unobserved (KD-007), which is why `publish-image.yml` is generated with the build
+  of reusable-workflow jobs (same-repo call observed). The workflows check out the central scripts from the hard-coded repository
+  `D10Scot/hardened-images` at `job.workflow_sha`, after a step that fails unless both values are as expected (so a caller
+  shipping its own `scripts/` can never be run in the signing job). The cross-repo case is unobserved (KD-007), which is why `publish-image.yml` is generated with the build
   jobs copied in (section 4 fallback) rather than nesting `./` calls.
 - **DHI attestations.** Statements are bare in-toto v0.1 JSON (no DSSE envelope); `subject[].digest` is `{sha256: <hex>}`.
   The attestation signatures verify with `keys/dhi.pub` but usually have no Rekor entry (KD-001). `dhi.io/golang:1.25-dev`

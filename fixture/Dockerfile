@@ -26,4 +26,4 @@ COPY --from=build --chown=65532:65532 /src/LICENSE /usr/share/doc/whoami/LICENSE
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/whoami"]
-CMD ["--port", "8080"]
+CMD ["--help"]

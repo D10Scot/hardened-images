@@ -12,14 +12,17 @@ RUN git clone --depth 1 --branch "${APP_VERSION}" https://github.com/traefik/who
  && test "$(git rev-parse HEAD)" = "${APP_COMMIT}" \
  && go mod download \
  && go build -trimpath -ldflags=-s -o /out/whoami .
-# Licence notices of everything linked into the binary (STANDARD 9.1): module LICENSE/NOTICE files plus the Go toolchain's.
+# Licence notices of everything linked into the binary (STANDARD 9.1): each module's LICENSE/NOTICE, plus the Go
+# runtime's BSD-3 text (the DHI toolchain image ships no GOROOT/LICENSE; its vendored golang.org/x/sys carries the same Go Authors text).
 RUN mkdir -p /out/licenses \
- && go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' . | sort -u | while read -r path dir; do \
+ && go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' . > /tmp/mods \
+ && sort -u -o /tmp/mods /tmp/mods \
+ && while read -r path dir; do \
       for f in "${dir}"/LICENSE* "${dir}"/COPYING* "${dir}"/NOTICE*; do \
         if [ -f "${f}" ]; then install -D -m 0444 "${f}" "/out/licenses/${path}/$(basename "${f}")"; fi; \
       done; \
-    done \
- && install -D -m 0444 "$(go env GOROOT)/LICENSE" /out/licenses/golang-go/LICENSE \
+    done < /tmp/mods \
+ && install -D -m 0444 "$(go env GOROOT)/src/cmd/vendor/golang.org/x/sys/LICENSE" /out/licenses/golang-go/LICENSE \
  && test -f /out/licenses/github.com/gorilla/websocket/LICENSE
 
 FROM dhi.io/static:20250419@sha256:a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c

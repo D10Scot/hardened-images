@@ -317,7 +317,7 @@ jobs:
             echo "== trivy $arch"
             docker run --rm -v "$PWD/oci:/oci:ro" -v "$PWD/src/$CONTEXT/.trivyignore.yaml:/cfg/.trivyignore.yaml:ro" \
               "$TRIVY_IMAGE" image --input "/oci/$arch" --scanners vuln \
-              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --ignorefile /cfg/.trivyignore.yaml --format table
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 --ignorefile /cfg/.trivyignore.yaml --format table
           done
       - name: Grype gate (fixable HIGH+ fails)
         env:

@@ -1,0 +1,156 @@
+name: ci
+
+on:
+  pull_request:  # no paths filter: the result check is required
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  HADOLINT_IMAGE: hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+  RENOVATE_IMAGE: ghcr.io/renovatebot/renovate:44@sha256:35777dd4aa87beee05ba64c7728a2c5e3c70687fdb654909710bac93c697efd1
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # gitleaks scans full history
+      - name: actionlint
+        uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca  # v1.7.12
+      - name: zizmor (online audits on)
+        uses: zizmorcore/zizmor-action@bd12b495c90993a4301c73398142281a61499af3  # v0.9.0
+        with:
+          # Plain output so findings FAIL the step (the SARIF default exits 0).
+          advanced-security: false
+          inputs: .github
+      - name: gitleaks (full history, digest-pinned CLI)
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            "$GITLEAKS_IMAGE" git --redact --no-banner --log-opts="--all" .
+      - name: hadolint (fixture Dockerfile)
+        run: docker run --rm -v "$PWD:/w:ro" -w /w "$HADOLINT_IMAGE" hadolint --config .hadolint.yaml fixture/Dockerfile
+
+  checker:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Checker break-check tests (every check has a mutation that must redden it)
+        run: python -I -m unittest discover -s checker/tests -v
+      - name: Conformance checker on the fixture
+        run: python -I checker/check.py --repo fixture --slug D10Scot/hardened-images
+      - name: publish-image.yml is the generated output of build-image.yml
+        run: python -I scripts/gen-workflows.py --check
+      - name: keys/dhi.pub matches the pinned hash
+        run: |
+          want=$(sed -n 's/^  DHI_KEY_SHA256: //p' .github/workflows/build-image.yml)
+          have=$(sha256sum keys/dhi.pub | cut -d' ' -f1)
+          [ "$want" = "$have" ] || { echo "::error::keys/dhi.pub sha256 $have != pinned $want"; exit 1; }
+      - name: Renovate config validator (preset and this repo's own config)
+        run: |
+          docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint renovate-config-validator "$RENOVATE_IMAGE" --strict renovate/image.json renovate.json
+
+  fixture:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/build-image.yml
+    with:
+      image: hardened-fixture
+      dockerfile: fixture/Dockerfile
+      context: fixture
+    secrets:
+      DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+      DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+
+  fixture-publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      security-events: write
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    uses: ./.github/workflows/publish-image.yml
+    with:
+      image: hardened-fixture
+      dockerfile: fixture/Dockerfile
+      context: fixture
+    secrets:
+      DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+      DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+
+  verify-fixture:
+    needs: fixture-publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - name: Verify the published digest the way a consumer would (STANDARD 8.3)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/d10scot/hardened-fixture
+          DIGEST: ${{ needs.fixture-publish.outputs.index-digest }}
+        run: |
+          set -euo pipefail
+          [ -n "$DIGEST" ] || { echo "::error::no published digest"; exit 1; }
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@[0-9a-f]{40}$' \
+            --certificate-github-workflow-repository D10Scot/hardened-images \
+            --certificate-github-workflow-ref refs/heads/main -o json | jq '.[0].optional | {Subject, Issuer, githubWorkflowRepository, githubWorkflowRef, githubWorkflowTrigger, githubWorkflowSha}' 
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo D10Scot/hardened-images \
+            --signer-workflow D10Scot/hardened-images/.github/workflows/publish-image.yml \
+            --source-ref refs/heads/main --deny-self-hosted-runners --format json | jq '.[0].verificationResult.signature.certificate | {subjectAlternativeName, sourceRepositoryURI, sourceRepositoryRef, runnerEnvironment, buildSignerURI}'
+
+  result:
+    name: ci / result
+    if: always()
+    needs: [lint, checker, fixture, fixture-publish, verify-fixture]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Every required job succeeded (skipped only where its event does not apply)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[]|"\(.key): \(.value.result)"'
+          if [ "$EVENT" = pull_request ]; then skip='["fixture-publish","verify-fixture"]'; else skip='["fixture"]'; fi
+          bad=$(echo "$NEEDS" | jq -r --argjson skip "$skip" '[to_entries[]|select(.value.result!="success" and ((.key as $k|$skip|index($k)) and .value.result=="skipped")|not)|.key]|join(",")')
+          [ -z "$bad" ] || { echo "::error::not successful: $bad"; exit 1; }

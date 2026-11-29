@@ -1,0 +1,130 @@
+name: rescan-image
+
+# Reusable workflow (STANDARD 5): rescan the published rolling tags with today's vulnerability DB and open,
+# update or close one `cve` issue per image digest. Never holds id-token or packages: write.
+# NOT YET EXERCISED against a published image (nothing is published yet); see docs/known-defects.md KD-004.
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+    secrets:
+      DHI_USERNAME:
+        required: true
+      DHI_TOKEN:
+        required: true
+
+permissions: {}
+
+env:
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  GRYPE_IMAGE: anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      digest: ${{ steps.s.outputs.digest }}
+      count: ${{ steps.s.outputs.count }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve the current digest, verify our own signature, scan
+        id: s
+        env:
+          IMAGE: ${{ inputs.image }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/d10scot/$IMAGE"
+          digest=$(docker buildx imagetools inspect "$ref:latest" --format '{{json .Manifest}}' | jq -r .digest)
+          cosign verify "$ref@$digest" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@[0-9a-f]{40}$' \
+            --certificate-github-workflow-repository "$REPOSITORY" --certificate-github-workflow-ref refs/heads/main > /dev/null
+          mkdir -p out
+          docker run --rm -v "$PWD/src/.trivyignore.yaml:/cfg/.trivyignore.yaml:ro" -v "$PWD/out:/out" "$TRIVY_IMAGE" image "$ref@$digest" \
+            --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /cfg/.trivyignore.yaml --format json --output /out/trivy.json --exit-code 0
+          docker run --rm -v "$PWD/src/.grype.yaml:/cfg/.grype.yaml:ro" "$GRYPE_IMAGE" "registry:$ref@$digest" --only-fixed -c /cfg/.grype.yaml -o json > out/grype.json
+          jq -n --slurpfile t out/trivy.json --slurpfile g out/grype.json '
+            ([$t[0].Results[]?.Vulnerabilities[]?|select(.Severity=="HIGH" or .Severity=="CRITICAL")|{id:.VulnerabilityID,pkg:.PkgName,installed:.InstalledVersion,fixed:.FixedVersion,severity:.Severity,scanner:"trivy"}]
+             + [$g[0].matches[]?|select(.vulnerability.severity=="High" or .vulnerability.severity=="Critical")|select((.vulnerability.fix.versions|length)>0)|{id:.vulnerability.id,pkg:.artifact.name,installed:.artifact.version,fixed:(.vulnerability.fix.versions|join(",")),severity:(.vulnerability.severity|ascii_upcase),scanner:"grype"}])' > out/findings.json
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq length out/findings.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: findings
+          path: out/findings.json
+          retention-days: 7
+
+  report:
+    needs: scan
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: findings
+          path: out
+      - name: Open, update or close the cve issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ needs.scan.outputs.digest }}
+        with:
+          script: |
+            const fs = require('fs');
+            const findings = JSON.parse(fs.readFileSync('out/findings.json', 'utf8'));
+            const title = `[cve] ${process.env.IMAGE}@${process.env.DIGEST.replace('sha256:', '').slice(0, 12)}`;
+            const {owner, repo} = context.repo;
+            const open = await github.paginate(github.rest.issues.listForRepo, {owner, repo, state: 'open', labels: 'cve', per_page: 100});
+            const existing = open.find(i => i.title === title);
+            const stale = open.filter(i => i.title !== title && i.title.startsWith(`[cve] ${process.env.IMAGE}@`));
+            const body = findings.length
+              ? `Fixable HIGH/CRITICAL findings in \`${process.env.IMAGE}@${process.env.DIGEST}\`:\n\n| id | package | installed | fixed | severity | scanner |\n| --- | --- | --- | --- | --- | --- |\n` + findings.map(f => `| ${f.id} | ${f.pkg} | ${f.installed} | ${f.fixed} | ${f.severity} | ${f.scanner} |`).join('\n')
+              : 'Clean on the latest rescan.';
+            if (findings.length) {
+              if (existing) await github.rest.issues.update({owner, repo, issue_number: existing.number, body});
+              else await github.rest.issues.create({owner, repo, title, body, labels: ['cve']});
+            } else if (existing) {
+              await github.rest.issues.createComment({owner, repo, issue_number: existing.number, body});
+              await github.rest.issues.update({owner, repo, issue_number: existing.number, state: 'closed'});
+            }
+            for (const i of stale) {
+              await github.rest.issues.createComment({owner, repo, issue_number: i.number, body: `Superseded: the published digest is now ${process.env.DIGEST}.`});
+              await github.rest.issues.update({owner, repo, issue_number: i.number, state: 'closed'});
+            }
+
+  result:
+    if: always()
+    needs: [scan, report]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          [ "$(echo "$NEEDS" | jq -r '[.[]|select(.result!="success")]|length')" = 0 ] || { echo "::error::rescan failed"; exit 1; }

@@ -1,0 +1,7 @@
+failure-threshold: warning
+ignored:
+  - DL3059  # consecutive RUNs are allowed; the build stage is a single clone-verify-build RUN by design
+trustedRegistries:
+  - dhi.io
+  - docker.io
+  - ghcr.io

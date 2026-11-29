@@ -1,0 +1,6 @@
+# actionlint's bundled schema predates job.workflow_repository / job.workflow_sha, which GitHub provides
+# in reusable-workflow jobs (sampled 2026-11-29, run 46316844216). Remove when actionlint learns them.
+paths:
+  .github/workflows/**/*.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'

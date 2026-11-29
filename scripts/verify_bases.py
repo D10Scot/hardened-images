@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""verify-bases: the DHI attestation gate (STANDARD 6.3) plus declared non-DHI build bases (6.1).
+
+Reads DHI_USERNAME / DHI_TOKEN from the environment (never printed). Needs `cosign` on PATH and a
+docker config logged in to dhi.io (cosign reads it for the referrer manifests).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checker"))
+import yaml  # noqa: E402
+
+REG = "https://dhi.io"
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+PRED_PROV = "https://slsa.dev/provenance/v1"
+PRED_VSA = "https://slsa.dev/verification_summary/v1"
+REF_RE = re.compile(r"^dhi\.io/([a-z0-9][a-z0-9._/-]*):[A-Za-z0-9._-]+@(sha256:[0-9a-f]{64})$")
+summary: list[str] = []
+
+
+class Gate(Exception):
+    pass
+
+
+def http(url: str, token: str | None = None, basic: str | None = None, accept: str | None = None) -> bytes:
+    req = urllib.request.Request(url)
+    if accept:
+        req.add_header("Accept", accept)
+    if basic:
+        req.add_header("Authorization", "Basic " + basic)
+    elif token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        raise Gate(f"HTTP {e.code} for {url.split('?')[0]}") from None
+
+
+def sha256_hex(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def cosign_verify(image: str, key: str, allow_missing_tlog: bool) -> str:
+    """Return "tlog" or "key-only". Key-only is accepted only when the single failure is a missing Rekor entry."""
+    v = subprocess.run(["cosign", "verify", image, "--key", key], capture_output=True, text=True)
+    if v.returncode == 0:
+        return "tlog"
+    if allow_missing_tlog and "not found in transparency log" in v.stderr:
+        v2 = subprocess.run(["cosign", "verify", image, "--key", key, "--insecure-ignore-tlog"], capture_output=True, text=True)
+        if v2.returncode == 0:
+            return "key-only"
+    tail = (v.stderr.strip().splitlines() or ["?"])[0]
+    raise Gate(f"cosign verify of {image} failed: {tail}")
+
+
+def gate_dhi(ref: str, platforms: list[str], key: str, builder_prefix: str, level: str, basic: str, allow_missing_tlog: bool) -> None:
+    m = REF_RE.match(ref)
+    if not m:
+        raise Gate(f"not a pinned dhi.io ref: {ref}")
+    repo, index_digest = m.group(1), m.group(2)
+    tok = json.loads(http(f"{REG}/token?service=registry.docker.io&scope=repository:{repo}:pull", basic=basic))["token"]
+    idx = json.loads(http(f"{REG}/v2/{repo}/manifests/{index_digest}", tok, accept=ACCEPT))
+    if "manifests" not in idx:
+        raise Gate(f"{ref}: pinned digest is a single manifest, not an index; pin the index digest")
+    for plat in platforms:
+        os_, arch = plat.split("/")
+        cands = [x for x in idx["manifests"] if x.get("platform", {}).get("os") == os_ and x.get("platform", {}).get("architecture") == arch]
+        if len(cands) != 1:
+            raise Gate(f"{ref}: expected one {plat} manifest, found {len(cands)}")
+        p = cands[0]["digest"]
+        refs = json.loads(http(f"{REG}/v2/{repo}/referrers/{p}", tok, accept=ACCEPT)).get("manifests", [])
+        found: dict[str, str] = {}
+        for r in refs:
+            if r.get("artifactType") != "application/vnd.in-toto+json":
+                continue
+            pt = (r.get("annotations") or {}).get("in-toto.io/predicate-type")
+            if pt in (PRED_PROV, PRED_VSA):
+                found.setdefault(pt, r["digest"])
+        for pt, label in ((PRED_PROV, "SLSA provenance"), (PRED_VSA, "verification summary (VSA)")):
+            if pt not in found:
+                raise Gate(f"{ref} {plat}: no {label} referrer on platform manifest {p}")
+        stmts = {}
+        tl: dict[str, str] = {}
+        for pt, a in found.items():
+            tl[pt] = cosign_verify(f"dhi.io/{repo}@{a}", key, allow_missing_tlog)
+            mf = json.loads(http(f"{REG}/v2/{repo}/manifests/{a}", tok, accept=ACCEPT))
+            if (mf.get("subject") or {}).get("digest") != p:
+                raise Gate(f"{ref} {plat}: attestation {a} subject {mf.get('subject')} != platform manifest {p}")
+            layer = mf["layers"][0]
+            blob = http(f"{REG}/v2/{repo}/blobs/{layer['digest']}", tok)
+            if "sha256:" + sha256_hex(blob) != layer["digest"]:
+                raise Gate(f"{ref} {plat}: attestation blob digest mismatch")
+            st = json.loads(blob)
+            if st.get("predicateType") != pt:
+                raise Gate(f"{ref} {plat}: statement predicateType {st.get('predicateType')} != {pt}")
+            if p.split(":")[1] not in {s.get("digest", {}).get("sha256") for s in st.get("subject", [])}:
+                raise Gate(f"{ref} {plat}: statement subjects do not contain {p}")
+            stmts[pt] = st["predicate"]
+        bid = stmts[PRED_PROV]["runDetails"]["builder"]["id"]
+        if not bid.startswith(builder_prefix):
+            raise Gate(f"{ref} {plat}: builder id {bid} does not start with {builder_prefix}")
+        vsa = stmts[PRED_VSA]
+        if vsa.get("verificationResult") != "PASSED":
+            raise Gate(f"{ref} {plat}: VSA verificationResult is {vsa.get('verificationResult')}, not PASSED")
+        if level not in (vsa.get("verifiedLevels") or []):
+            raise Gate(f"{ref} {plat}: VSA verifiedLevels {vsa.get('verifiedLevels')} lacks {level}")
+        summary.append(f"| {ref} | {plat} | {p} | {found[PRED_PROV][:19]}.. / {found[PRED_VSA][:19]}.. | {bid} | PASSED {level}; signature: {'+'.join(sorted(set(tl.values())))} |")
+
+
+def gate_non_dhi(bases: list[dict], hardening: Path) -> None:
+    declared = {}
+    if hardening.exists():
+        declared = {b["image"]: b for b in (yaml.safe_load(hardening.read_text()) or {}).get("build_bases") or []}
+    for b in bases:
+        if b["role"] == "final":
+            raise Gate(f"Dockerfile:{b['line']} final stage base must be dhi.io, got {b['ref']}")
+        d = declared.get(b["ref"])
+        if not d:
+            raise Gate(f"Dockerfile:{b['line']} non-DHI base {b['ref']} is not declared in hardening.yaml build_bases")
+        how = d.get("verify")
+        if how == "none":
+            if not d.get("reason"):
+                raise Gate(f"build_bases {b['ref']}: verify none needs a reason")
+            summary.append(f"| {b['ref']} | - | - | - | - | UNVERIFIED (deviation: {d['reason']}) |")
+        elif how == "cosign-keyless":
+            v = subprocess.run(["cosign", "verify", b["ref"], "--certificate-identity", d["identity"], "--certificate-oidc-issuer", d["issuer"]], capture_output=True, text=True)
+            if v.returncode != 0:
+                raise Gate(f"build_bases {b['ref']}: cosign keyless verify failed")
+            summary.append(f"| {b['ref']} | - | - | - | {d['identity']} | cosign keyless OK |")
+        else:
+            raise Gate(f"build_bases {b['ref']}: verify method {how!r} is not implemented (fails closed)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dhi-bases", required=True, help="JSON list of dhi.io refs")
+    ap.add_argument("--non-dhi-bases", default="[]", help="JSON list of base objects")
+    ap.add_argument("--platforms", required=True)
+    ap.add_argument("--key", required=True)
+    ap.add_argument("--expected-key-sha256", required=True)
+    ap.add_argument("--builder-prefix", default="https://github.com/docker-hardened-images/")
+    ap.add_argument("--level", default="SLSA_BUILD_LEVEL_3")
+    ap.add_argument("--allow-missing-tlog", action="store_true", help="accept key-verified signatures with no Rekor entry (known defect KD-001)")
+    ap.add_argument("--hardening", default="hardening.yaml")
+    ap.add_argument("--summary-file")
+    a = ap.parse_args()
+    try:
+        actual = sha256_hex(Path(a.key).read_bytes())
+        if actual != a.expected_key_sha256:
+            raise Gate(f"keys/dhi.pub sha256 {actual} != pinned {a.expected_key_sha256} (key changed; rotation needs a reviewed PR)")
+        basic = base64.b64encode(f"{os.environ['DHI_USERNAME']}:{os.environ['DHI_TOKEN']}".encode()).decode()
+        plats = [p for p in a.platforms.split(",") if p]
+        for ref in json.loads(a.dhi_bases):
+            gate_dhi(ref, plats, a.key, a.builder_prefix, a.level, basic, a.allow_missing_tlog)
+        gate_non_dhi(json.loads(a.non_dhi_bases), Path(a.hardening))
+        rc = 0
+    except Gate as e:
+        print(f"::error::verify-bases: {e}")
+        summary.append(f"| FAILED | | | | | {e} |")
+        rc = 1
+    except KeyError as e:
+        print(f"::error::verify-bases: missing {e}")
+        rc = 1
+    head = "### verify-bases\n\n| base | platform | platform manifest | attestations | builder | result |\n| --- | --- | --- | --- | --- | --- |\n"
+    text = head + "\n".join(summary) + "\n"
+    if a.summary_file:
+        with open(a.summary_file, "a") as f:
+            f.write(text)
+    print(text)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

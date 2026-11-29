@@ -1,0 +1,26 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "docker:pinDigests"
+  ],
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "schedule": ["before 6am on monday"],
+  "prHourlyLimit": 0,
+  "packageRules": [
+    { "description": "Actions wait 14 days and are reviewed by a human", "matchManagers": ["github-actions"], "minimumReleaseAge": "14 days", "automerge": false },
+    { "description": "Never silently re-point an action SHA within the same tag", "matchManagers": ["github-actions"], "matchUpdateTypes": ["pinDigest"], "enabled": false },
+    { "description": "Tool and base images referenced in workflows: digest bumps are reviewed here", "matchDatasources": ["docker"], "automerge": false }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Tool images pinned as `image:tag@sha256:...` in workflow env blocks",
+      "managerFilePatterns": ["/^\\.github/workflows/(build|lint|rescan)-image\\.yml$/"],
+      "matchStrings": ["[A-Z_]+_IMAGE: (?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}

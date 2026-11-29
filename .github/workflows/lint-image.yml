@@ -1,0 +1,71 @@
+name: lint-image
+
+# Reusable workflow (STANDARD 5). No inputs, no secrets. hadolint, actionlint, zizmor, gitleaks and the
+# conformance checker run against the CALLER repository. The checker runs on the runner's Python with
+# hash-locked PyYAML because dhi.io needs credentials and this workflow takes none (deviation KD-002).
+
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  HADOLINT_IMAGE: hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # gitleaks scans full history
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .central
+          persist-credentials: false
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r .central/checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Conformance checker (offline checks and central SHA reachability)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -I .central/checker/check.py --repo . --online
+      - name: hadolint
+        run: docker run --rm -v "$PWD:/w:ro" -v "$PWD/.central/.hadolint.yaml:/cfg/.hadolint.yaml:ro" -w /w "$HADOLINT_IMAGE" hadolint --config /cfg/.hadolint.yaml Dockerfile
+      - name: actionlint
+        uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca  # v1.7.12
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@bd12b495c90993a4301c73398142281a61499af3  # v0.9.0
+        with:
+          # Plain output so findings FAIL the step (the SARIF default exits 0 and needs security-events: write).
+          advanced-security: false
+          inputs: .github
+      - name: gitleaks (full history, digest-pinned CLI)
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            "$GITLEAKS_IMAGE" git --redact --no-banner --log-opts="--all" .
+
+  result:
+    if: always()
+    needs: [lint]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[]|"\(.key): \(.value.result)"'
+          [ "$(echo "$NEEDS" | jq -r '[.[]|select(.result!="success")]|length')" = 0 ] || { echo "::error::lint failed"; exit 1; }

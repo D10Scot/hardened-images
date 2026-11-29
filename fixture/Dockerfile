@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # renovate: datasource=github-tags depName=traefik/whoami
-ARG APP_VERSION=v1.12.0
-ARG APP_COMMIT=1ce75d01b6978863647da42557a707a479da3a51
+ARG APP_VERSION=v1.11.0
+ARG APP_COMMIT=7e57190724ca7c0a74aa7f878b6cefe13b11994f
 
 FROM dhi.io/golang:1.26-dev@sha256:1b67e5ba98ad99ef3822ff47ee24e01ce5a15c00985006730361eab247dd8a27 AS build
 ARG APP_VERSION

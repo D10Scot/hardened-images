@@ -55,7 +55,7 @@ MUTATIONS = {
     "C07_exception_expired": ("C07", "expired on 2026-01-01", lambda r: sub(r / "hardening.yaml", "exceptions: []", "exceptions:\n  - {rule: 'fs:/bin/sh', reason: x, expires: 2026-01-01}")),
     "C07_egress_host_without_reason": ("C07", "egress.build entry needs host and reason", lambda r: sub(r / "hardening.yaml", "    - {host: sum.golang.org, reason: \"Go checksum database\"}", "    - {host: sum.golang.org}")),
     "C08_version_arg_without_annotation": ("C08", "no `# renovate:` annotation", lambda r: sub(r / "Dockerfile", "# renovate: datasource=github-tags depName=traefik/whoami\n", "")),
-    "C08_app_commit_not_40_hex": ("C08", "APP_COMMIT=<40 hex>", lambda r: sub(r / "Dockerfile", "ARG APP_COMMIT=1ce75d01b6978863647da42557a707a479da3a51\n", "ARG APP_COMMIT=v1\n")),
+    "C08_app_commit_not_40_hex": ("C08", "APP_COMMIT=<40 hex>", lambda r: sub(r / "Dockerfile", "ARG APP_COMMIT=7e57190724ca7c0a74aa7f878b6cefe13b11994f\n", "ARG APP_COMMIT=v1\n")),
     "C08_hardcoded_version_in_run": ("C08", "version-like literal", lambda r: sub(r / "Dockerfile", "RUN git clone", "RUN curl -fsSL https://example.com/tool-1.2.3.tgz -o /tmp/t && git clone")),
     "C09_trivy_entry_expired": ("C09", "exception expired on 2026-01-01", lambda r: ((r / ".trivyignore.yaml").write_text("vulnerabilities:\n  - {id: CVE-2026-1, statement: x, expired_at: 2026-01-01}\n"), (r / ".grype.yaml").write_text("ignore:\n  - {vulnerability: CVE-2026-1, reason: x}\n"))),
     "C09_trivy_entry_without_expiry": ("C09", "missing or invalid `expired_at`", lambda r: ((r / ".trivyignore.yaml").write_text("vulnerabilities:\n  - {id: CVE-2026-1, statement: x}\n"), (r / ".grype.yaml").write_text("ignore:\n  - {vulnerability: CVE-2026-1, reason: x}\n"))),

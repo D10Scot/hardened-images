@@ -29,6 +29,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0  # gitleaks scans full history
+      - name: injectable
+        run: echo "${{ github.event.pull_request.title }}"
       - name: actionlint
         uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca  # v1.7.12
       - name: zizmor (online audits on)

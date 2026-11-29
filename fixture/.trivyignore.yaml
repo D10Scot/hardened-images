@@ -1,1 +1,2 @@
-vulnerabilities: []
+vulnerabilities:
+  - {id: CVE-2026-0001, statement: "break-check", expired_at: 2026-01-01}

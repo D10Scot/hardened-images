@@ -46,6 +46,11 @@ MUTATIONS = {
     "C02_add_url_without_checksum": ("C02", "remote ADD has no `--checksum=sha256:<64hex>`", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nADD https://example.com/tool.tar.gz /tmp/\n")),
     "C02_add_git_unpinned": ("C02", "git source is not pinned to a 40-hex commit", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nADD https://github.com/traefik/whoami.git#v1.11.0 /tmp/w\n")),
     "C02_final_stage_dev_variant": ("C02", "final stage uses a -dev variant", lambda r: sub(r / "Dockerfile", "FROM dhi.io/static:20250419@", "FROM dhi.io/static:20250419-dev@")),
+    "C02_escape_directive_hides_from": ("C02", "`# escape=` parser directive", lambda r: sub(r / "Dockerfile", "# renovate: datasource", "# escape=`\n# renovate: datasource")),
+    "C02_heredoc_run": ("C02", "heredoc", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nRUN <<EOF\ntrue\nEOF\n")),
+    "C02_mount_from_uppercase_key": ("C02", "RUN --mount from= not digest-pinned", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nRUN --mount=type=bind,FROM=alpine:3.20,target=/a true\n")),
+    "C02_mount_from_quoted_field": ("C02", "RUN --mount from= not digest-pinned", lambda r: sub(r / "Dockerfile", "WORKDIR /src\n", "WORKDIR /src\nRUN --mount=type=bind,\"from=alpine:3.20\",target=/a true\n")),
+    "C06_no_licence_notices": ("C06", "ships no licence notices", lambda r: sub(r / "Dockerfile", "COPY --from=build --chown=65532:65532 /src/LICENSE /usr/share/doc/whoami/LICENSE\nCOPY --from=build --chown=65532:65532 /out/licenses/ /usr/share/doc/whoami/third-party/\n", "")),
     "C03_action_unpinned": ("C03", "not pinned to a 40-hex SHA", lambda r: sub(r / ".github/workflows/lint.yml", "@" + "0" * 40 + "  # v0.0.0", "@main")),
     "C03_action_sha_without_version_comment": ("C03", "not pinned to a 40-hex SHA with a `# vX.Y.Z` comment", lambda r: sub(r / ".github/workflows/lint.yml", "  # v0.0.0", "")),
     "C04_renovate_automerge_true": ("C04", "automerge: true outside the preset", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "packageRules": [{"matchManagers": ["github-actions"], "automerge": True}]}))),
@@ -132,6 +137,83 @@ class Boundaries(unittest.TestCase):
         self.assertEqual([x for x in run_checker(FIXTURE) if "-dev" in x["message"]], [])
 
 
+class ParserDifferentials(unittest.TestCase):
+    """Reviewer repros (review 2 R2-B1): constructs on which a hand parser and BuildKit disagree must fail closed."""
+
+    REPROS = Path("/Users/dion/git/hardened/_notes/review2-repros")
+
+    def test_escape_bypass_dockerfile_is_flagged_and_resolve_refuses(self):
+        text = (FIXTURE / "Dockerfile").read_text()
+        bypass = text.replace("# renovate:", "# escape=`\n# renovate:", 1).replace(
+            "FROM dhi.io/static:", "ENV MARKER=x\\\nFROM alpine:3.20\n\nFROM dhi.io/static:", 1
+        ).replace("USER 65532", "COPY --from=1 /etc/alpine-release /x\nUSER 65532", 1)
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d) / "f"
+            shutil.copytree(FIXTURE, tmp)
+            (tmp / "Dockerfile").write_text(bypass)
+            self.assertTrue([x for x in run_checker(tmp) if x["id"] == "C02" and "escape" in x["message"]])
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/resolve.py"), "--image", "x", "--context", ".", "--dockerfile", "Dockerfile", "--platforms", "linux/amd64", "--sha", "0" * 40], capture_output=True, text=True, cwd=tmp)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("unsupported construct", r.stderr)
+
+    def test_mount_spec_keys_are_lowercased_and_csv_parsed(self):
+        import hlib
+
+        for spec in ("type=bind,FROM=alpine:3.20,target=/a", 'type=bind,"from=alpine:3.20",target=/a', "type=bind,From=alpine:3.20,target=/a"):
+            df = hlib.parse_dockerfile(f"FROM scratch\nRUN --mount={spec} true\n")
+            self.assertEqual([r for _, r in hlib.mount_from_images(df)], ["alpine:3.20"], spec)
+        df = hlib.parse_dockerfile('FROM scratch\nRUN --mount=type=bind,"from=alpine target=/a true\n')
+        self.assertEqual([r for _, r in hlib.mount_from_images(df)], ["<unparseable --mount>"])
+
+    def test_ordinary_dockerfile_has_nothing_unsupported(self):
+        import hlib
+
+        self.assertEqual(hlib.parse_dockerfile((FIXTURE / "Dockerfile").read_text()).unsupported, [])
+
+
+class VerifyBasesDigestCheck(unittest.TestCase):
+    def _gate(self, lie_index: bool, lie_manifest: bool):
+        import hashlib, importlib.util
+
+        spec = importlib.util.spec_from_file_location("vb", ROOT / "scripts/verify_bases.py")
+        vb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vb)
+        H = lambda b: "sha256:" + hashlib.sha256(b).hexdigest()
+        prov = json.dumps({"predicateType": vb.PRED_PROV, "subject": [{"digest": {"sha256": "2" * 64}}], "predicate": {"runDetails": {"builder": {"id": "https://github.com/docker-hardened-images/x"}}}}).encode()
+        vsa = json.dumps({"predicateType": vb.PRED_VSA, "subject": [{"digest": {"sha256": "2" * 64}}], "predicate": {"verificationResult": "PASSED", "verifiedLevels": ["SLSA_BUILD_LEVEL_3"]}}).encode()
+        P = "sha256:" + "2" * 64
+        idx = json.dumps({"manifests": [{"digest": P, "platform": {"os": "linux", "architecture": "amd64"}}]}).encode()
+        mfs = {pt: json.dumps({"subject": {"digest": P}, "layers": [{"digest": H(b)}]}).encode() for pt, b in ((vb.PRED_PROV, prov), (vb.PRED_VSA, vsa))}
+        IDX = "sha256:" + "1" * 64 if lie_index else H(idx)
+        A = {pt: ("sha256:" + ("a" if pt == vb.PRED_PROV else "b") * 64) if lie_manifest else H(m) for pt, m in mfs.items()}
+        served = {f"/manifests/{IDX}": idx, f"/referrers/{P}": json.dumps({"manifests": [{"artifactType": "application/vnd.in-toto+json", "digest": A[pt], "annotations": {"in-toto.io/predicate-type": pt}} for pt in mfs]}).encode(), f"/blobs/{H(prov)}": prov, f"/blobs/{H(vsa)}": vsa}
+        served.update({f"/manifests/{A[pt]}": mfs[pt] for pt in mfs})
+
+        def http(url, token=None, basic=None, accept=None):
+            if "/token?" in url:
+                return b'{"token":"t"}'
+            for k, v in served.items():
+                if url.endswith(k):
+                    return v
+            raise vb.Gate("404 " + url)
+
+        vb.http = http
+        vb.cosign_verify = lambda image, key, allow: "tlog"
+        vb.summary = []
+        vb.gate_dhi(f"dhi.io/static:1@{IDX}", ["linux/amd64"], "k", "https://github.com/docker-hardened-images/", "SLSA_BUILD_LEVEL_3", "b", True)
+
+    def test_honest_registry_passes(self):
+        self._gate(False, False)
+
+    def test_index_bytes_not_matching_digest_are_rejected(self):
+        with self.assertRaisesRegex(Exception, "index .* served bytes hash to"):
+            self._gate(True, False)
+
+    def test_attestation_manifest_bytes_not_matching_digest_are_rejected(self):
+        with self.assertRaisesRegex(Exception, "attestation manifest .* served bytes hash to"):
+            self._gate(False, True)
+
+
 class Coverage(unittest.TestCase):
     def test_every_offline_check_has_a_mutation(self):
         ids = {v[0] for v in MUTATIONS.values()}
@@ -180,6 +262,18 @@ class ScanTools(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("usr/local/bin/app: setuid/setgid bit set", r.stdout)
             self.assertIn("/bin/sh: shell or package manager present", r.stdout)
+
+    def test_fscheck_does_not_honour_expired_or_undated_fs_exception(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = Path(d) / "a.tar"
+            a.write_bytes(oci_archive({"bin/sh": (b"x", 0o755)}))
+            for exp, want in (("2026-12-31", 0), ("2026-11-29", 0), ("2026-11-28", 1), (None, 1), ("garbage", 1)):
+                h = Path(d) / "h.yaml"
+                h.write_text("exceptions:\n  - {rule: 'fs:/bin/sh', reason: r" + (f", expires: {exp}" if exp else "") + "}\n")
+                r = scan_tools("fscheck", str(a), "--hardening", str(h), "--today", "2026-11-29")
+                self.assertEqual(r.returncode, want, f"{exp}: {r.stdout}")
+                if want:
+                    self.assertIn("is not honoured", r.stdout)
 
     def test_digests_reports_manifest_digest(self):
         with tempfile.TemporaryDirectory() as d:

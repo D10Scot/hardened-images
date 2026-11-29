@@ -104,6 +104,8 @@ class Checker:
             return
         if not (df.syntax and df.syntax.startswith("docker/dockerfile:") and hlib.DIGEST_RE.search(df.syntax)):
             self.add("C02", "Dockerfile", df.syntax_line or 1, f"# syntax= frontend not digest-pinned: {df.syntax or '(missing)'}")
+        for ln, why in df.unsupported:
+            self.add("C02", "Dockerfile", ln, f"unsupported Dockerfile construct (parser differential risk): {why}")
         names = {s.name for s in df.stages if s.name}
         for s in df.stages:
             if s.image in names or s.image == "scratch":
@@ -237,6 +239,10 @@ class Checker:
                     m = re.match(r"(\d+)", tok)
                     if m and int(m.group(1)) < 1024:
                         self.add("C06", "Dockerfile", ins.line, f"EXPOSE port {m.group(1)} is below 1024")
+        if not self.hardening.get("notices_none_reason") and not any(
+            i.op == "COPY" and any(t.startswith("/usr/share/doc/") for t in i.args.split()[-1:]) for i in fin.instrs
+        ):
+            self.add("C06", "Dockerfile", fin.line, "final stage ships no licence notices (no COPY into /usr/share/doc/); copy the notices of everything linked in, or give hardening.yaml `notices_none_reason`")
         if user is None:
             self.add("C06", "Dockerfile", fin.line, "final stage has no USER instruction")
         else:

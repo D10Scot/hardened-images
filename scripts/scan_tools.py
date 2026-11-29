@@ -56,11 +56,18 @@ FORBIDDEN = ["bin/sh", "usr/bin/sh", "bin/bash", "usr/bin/bash", "sbin/apk", "us
 
 def cmd_fscheck(a) -> int:
     allowed = set()
+    today = dt.date.fromisoformat(a.today) if a.today else dt.datetime.now(dt.timezone.utc).date()
+    expired = []
     if a.hardening and Path(a.hardening).exists():
         h = yaml.safe_load(Path(a.hardening).read_text()) or {}
         for e in h.get("exceptions") or []:
-            if e.get("rule", "").startswith("fs:"):
-                allowed.add(e["rule"][3:].lstrip("/"))
+            if str(e.get("rule", "")).startswith("fs:"):
+                # Expiry is enforced here as well as by checker C07: the scheduled publish path never runs lint.
+                d = ignorefiles._date(e.get("expires"))
+                if d is None or d < today:
+                    expired.append(f"hardening.yaml exception {e['rule']}: expires {e.get('expires')!r} is missing, invalid or before {today}; it is not honoured")
+                else:
+                    allowed.add(e["rule"][3:].lstrip("/"))
     files: dict[str, tarfile.TarInfo] = {}
     with tarfile.open(a.archive) as tf:
         _, mf = oci_manifest(tf)
@@ -76,7 +83,7 @@ def cmd_fscheck(a) -> int:
                             del files[k]
                         continue
                     files[p] = m
-    bad = []
+    bad = list(expired)
     for p, m in sorted(files.items()):
         if (m.isfile() or m.islnk()) and m.mode & 0o6000:
             bad.append(f"{p}: setuid/setgid bit set (mode {oct(m.mode)})")
@@ -94,7 +101,7 @@ def main() -> int:
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("digests"); p.add_argument("archive"); p.set_defaults(fn=cmd_digests)
     p = sp.add_parser("expiry"); p.add_argument("--trivy", default=".trivyignore.yaml"); p.add_argument("--grype", default=".grype.yaml"); p.add_argument("--today"); p.set_defaults(fn=cmd_expiry)
-    p = sp.add_parser("fscheck"); p.add_argument("archive"); p.add_argument("--hardening"); p.set_defaults(fn=cmd_fscheck)
+    p = sp.add_parser("fscheck"); p.add_argument("archive"); p.add_argument("--hardening"); p.add_argument("--today"); p.set_defaults(fn=cmd_fscheck)
     a = ap.parse_args()
     return a.fn(a)
 

@@ -49,6 +49,8 @@ def main() -> None:
             die(f"{label} must be a plain relative path inside the repository: {v!r}")
 
     df = hlib.parse_dockerfile(Path(a.dockerfile).read_text())
+    for ln, why in df.unsupported:
+        die(f"Dockerfile:{ln} unsupported construct (parser differential risk): {why}")
     if not df.stages:
         die("Dockerfile has no FROM")
     bases, seen = [], set()

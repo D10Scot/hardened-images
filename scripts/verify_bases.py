@@ -70,13 +70,21 @@ def cosign_verify(image: str, key: str, allow_missing_tlog: bool) -> str:
     raise Gate(f"cosign verify of {image} failed: {tail}")
 
 
+def fetch_manifest(repo: str, digest: str, tok: str, what: str) -> dict:
+    """Fetch a manifest by digest and require its bytes to hash to that digest (a registry is not trusted to honour it)."""
+    raw = http(f"{REG}/v2/{repo}/manifests/{digest}", tok, accept=ACCEPT)
+    if "sha256:" + sha256_hex(raw) != digest:
+        raise Gate(f"{what} {digest}: served bytes hash to sha256:{sha256_hex(raw)}, not the requested digest")
+    return json.loads(raw)
+
+
 def gate_dhi(ref: str, platforms: list[str], key: str, builder_prefix: str, level: str, basic: str, allow_missing_tlog: bool) -> None:
     m = REF_RE.match(ref)
     if not m:
         raise Gate(f"not a pinned dhi.io ref: {ref}")
     repo, index_digest = m.group(1), m.group(2)
     tok = json.loads(http(f"{REG}/token?service=registry.docker.io&scope=repository:{repo}:pull", basic=basic))["token"]
-    idx = json.loads(http(f"{REG}/v2/{repo}/manifests/{index_digest}", tok, accept=ACCEPT))
+    idx = fetch_manifest(repo, index_digest, tok, "index")
     if "manifests" not in idx:
         raise Gate(f"{ref}: pinned digest is a single manifest, not an index; pin the index digest")
     for plat in platforms:
@@ -100,7 +108,7 @@ def gate_dhi(ref: str, platforms: list[str], key: str, builder_prefix: str, leve
         tl: dict[str, str] = {}
         for pt, a in found.items():
             tl[pt] = cosign_verify(f"dhi.io/{repo}@{a}", key, allow_missing_tlog)
-            mf = json.loads(http(f"{REG}/v2/{repo}/manifests/{a}", tok, accept=ACCEPT))
+            mf = fetch_manifest(repo, a, tok, "attestation manifest")
             if (mf.get("subject") or {}).get("digest") != p:
                 raise Gate(f"{ref} {plat}: attestation {a} subject {mf.get('subject')} != platform manifest {p}")
             layer = mf["layers"][0]

@@ -28,12 +28,19 @@ class Dockerfile:
     syntax_line: int
     stages: list[Stage]
     instrs: list[Instr]  # every instruction, including ARG before first FROM
+    # Constructs this hand parser cannot read the way BuildKit does. Callers MUST fail closed on any entry:
+    # a differential between this parser and BuildKit hides FROM/--from/--mount refs from every pin gate.
+    unsupported: list[tuple[int, str]] = field(default_factory=list)
+
+
+HEREDOC_RE = re.compile(r"<<-?\s*[\"']?[A-Za-z_]")
 
 
 def parse_dockerfile(text: str) -> Dockerfile:
     syntax, syntax_line = None, 0
     instrs: list[Instr] = []
     stages: list[Stage] = []
+    unsupported: list[tuple[int, str]] = []
     lines = text.splitlines()
     i = 0
     while i < len(lines):
@@ -44,6 +51,8 @@ def parse_dockerfile(text: str) -> Dockerfile:
             i += 1
             continue
         if stripped.startswith("#"):
+            if re.match(r"#\s*escape\s*=", stripped, re.I):
+                unsupported.append((lineno, "`# escape=` parser directive changes the line-continuation character; this checker only models `\\`"))
             m = re.match(r"#\s*syntax\s*=\s*(\S+)", stripped)
             if m and syntax is None and not instrs:
                 syntax, syntax_line = m.group(1), lineno
@@ -60,6 +69,8 @@ def parse_dockerfile(text: str) -> Dockerfile:
         op, _, args = buf.partition(" ")
         ins = Instr(lineno, op.upper(), args.strip())
         instrs.append(ins)
+        if ins.op in ("RUN", "COPY", "ADD") and HEREDOC_RE.search(ins.args):
+            unsupported.append((lineno, f"{ins.op} heredoc (`<<`) bodies are not modelled; use a script file copied from the context"))
         if ins.op == "FROM":
             toks = [t for t in ins.args.split() if not t.startswith("--")]
             name = toks[2] if len(toks) >= 3 and toks[1].upper() == "AS" else None
@@ -67,7 +78,7 @@ def parse_dockerfile(text: str) -> Dockerfile:
         elif stages:
             stages[-1].instrs.append(ins)
         i += 1
-    return Dockerfile(syntax, syntax_line, stages, instrs)
+    return Dockerfile(syntax, syntax_line, stages, instrs, unsupported)
 
 
 def registry_of(ref: str) -> str:
@@ -84,7 +95,7 @@ def copy_from_images(df: Dockerfile) -> list[tuple[int, str]]:
     for ins in df.instrs:
         if ins.op != "COPY":
             continue
-        m = re.search(r"--from=(\S+)", ins.args)
+        m = re.search(r"--from=(\S+)", ins.args, re.I)
         if m and m.group(1) not in names and not m.group(1).isdigit():
             out.append((ins.line, m.group(1)))
     return out
@@ -94,22 +105,59 @@ def _is_image_ref(x: str, names: set[str]) -> bool:
     return bool(x) and x not in names and not x.isdigit() and x != "scratch"
 
 
+def _flag_tokens(args: str) -> list[str]:
+    """Leading `--flag...` tokens of an instruction, split on whitespace outside double quotes (as BuildKit does)."""
+    toks, i, n = [], 0, len(args)
+    while i < n:
+        while i < n and args[i].isspace():
+            i += 1
+        if args[i:i + 2] != "--":
+            break
+        j, inq = i, False
+        while j < n and (inq or not args[j].isspace()):
+            if args[j] == '"':
+                inq = not inq
+            j += 1
+        toks.append(args[i:j])
+        i = j
+    return toks
+
+
+def mount_specs(ins: Instr) -> list[dict[str, str] | None]:
+    """Parsed `--mount=` specs of a RUN as {lowercased key: value}. BuildKit CSV-parses the value and lowercases
+    keys (commands_runmount.go); None marks a spec that does not CSV-parse, which callers must treat as a failure."""
+    import csv
+
+    out: list[dict[str, str] | None] = []
+    for tok in _flag_tokens(ins.args):
+        if not tok.lower().startswith("--mount="):
+            continue
+        try:
+            fields = next(csv.reader([tok[len("--mount="):]], strict=True))
+        except (csv.Error, StopIteration):
+            out.append(None)
+            continue
+        spec = {}
+        for f in fields:
+            k, _, v = f.partition("=")
+            spec[k.strip().lower()] = v.strip()
+        out.append(spec)
+    return out
+
+
 def mount_from_images(df: Dockerfile) -> list[tuple[int, str]]:
-    """RUN --mount=...,from=<x> where x is an image ref (flags are only read before the command)."""
+    """RUN --mount=...,from=<x> where x is an image ref (flags are only read before the command).
+    A mount spec that does not CSV-parse is reported as the ref `<unparseable --mount>` so it can never pass a pin check."""
     names = {s.name for s in df.stages if s.name}
     out = []
     for ins in df.instrs:
         if ins.op != "RUN":
             continue
-        for tok in ins.args.split():
-            if not tok.startswith("--"):
-                break
-            if not tok.startswith("--mount="):
-                continue
-            for kv in tok[len("--mount="):].split(","):
-                k, _, v = kv.partition("=")
-                if k.strip() == "from" and _is_image_ref(v.strip("\"'"), names):
-                    out.append((ins.line, v.strip("\"'")))
+        for spec in mount_specs(ins):
+            if spec is None:
+                out.append((ins.line, "<unparseable --mount>"))
+            elif _is_image_ref(spec.get("from", "").strip("\"'"), names):
+                out.append((ins.line, spec["from"].strip("\"'")))
     return out
 
 

@@ -296,7 +296,7 @@ showed DHI signs with a **key**, not keylessly. Its attestations are OCI 1.1 ref
 on the image does **not** find them. For each `FROM` index digest and each built
 platform, the gate does the following:
 
-1. It resolves the platform manifest digest `P` from the pinned index digest.
+1. It fetches the pinned index and requires `sha256(bytes) == index digest` (the registry is not trusted to honour a digest), then resolves the platform manifest digest `P` from it. Each attestation manifest `A` is hash-checked against its digest in the same way, and each statement blob against its layer digest.
 2. It fetches `GET https://dhi.io/v2/<repo>/referrers/<P>` (bearer token from
    `https://dhi.io/token`, `service=registry.docker.io`, scope pull).
 3. It selects the referrers with `artifactType == application/vnd.in-toto+json` and
@@ -478,6 +478,16 @@ available only to the `publish` job, which runs no caller-controlled code.
   this. The `scan` job fails if `/bin/sh`, `apk`, `apt`, `dpkg` or `rpm` exist in the
   final filesystem, unless `hardening.yaml` lists the path with a reason.
 - `EXPOSE` uses ports ≥ 1024.
+- **Dependency notices.** An image that redistributes compiled-in or bundled third-party
+  code (statically linked Go modules, vendored Node packages, the Go toolchain's runtime)
+  carries each component's licence and NOTICE file under `/usr/share/doc/<app>/`
+  (BSD, MIT and Apache-2.0 require the notice in binary redistributions; an SBOM names
+  the licence but does not reproduce it). The build stage collects them (for Go,
+  `go list -deps` and each module's `LICENSE*`/`COPYING*`/`NOTICE*`) and the final stage
+  copies them in. C06 requires a `COPY` into `/usr/share/doc/` in the final stage; an
+  image that ships none gives `notices_none_reason` in `hardening.yaml`. C06 checks that
+  notices are shipped, not that they are complete; the fixture's smoke and review confirm
+  completeness for its own dependencies.
 - A `HEALTHCHECK` **SHOULD** exist and must use the app binary itself (there is no
   shell, so no `curl` or `wget`).
 - OCI labels: `org.opencontainers.image.{source,revision,version,licenses,title}`.
@@ -781,11 +791,11 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | ID | Check | Offline/online |
 | --- | --- | --- |
 | C01 | Every required file in 12.1 exists, and the README contains the mode, the SLSA claim line and the image reference. | off |
-| C02 | Every `FROM`, `COPY --from=<image>` and `RUN --mount=...from=<image>` has `@sha256:<64hex>`, and every remote `ADD` has `--checksum=sha256:<64hex>` (git URLs: `#<40hex>`). The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. | off |
+| C02 | Every `FROM`, `COPY --from=<image>` and `RUN --mount=...from=<image>` has `@sha256:<64hex>`, and every remote `ADD` has `--checksum=sha256:<64hex>` (git URLs: `#<40hex>`). The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. The Dockerfile uses no construct this checker cannot read as BuildKit does: a `# escape=` directive or a `RUN`/`COPY`/`ADD` heredoc fails closed. `--mount` specs are CSV-parsed with lowercased keys, as BuildKit does. | off |
 | C03 | Every `uses:` is a 40-hex SHA with a `# vX.Y.Z` comment. Central reusable-workflow SHAs are reachable from `D10Scot/hardened-images` `main` (compare API: `status` is `behind` or `identical`). | off / **on** |
 | C04 | `renovate.json` extends the preset at a tag and does not loosen it: no `automerge: true` outside the preset's rules, no `minimumReleaseAge` below 7 days, no `minimumReleaseAgeBehaviour` override. | off |
 | C05 | The callers match the canonical templates (12.2): `permissions: {}` at top level, exact per-job permission sets, no `secrets: inherit`, no `paths`/`paths-ignore` on required workflows, `pr` and `main` guarded exactly as in the template, `pr` calling `build-image.yml` and `main` calling `publish-image.yml` at the **same** SHA. | off |
-| C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` whose UID is not 0 (compared as an integer, so `000:0` is root), and its `EXPOSE` ports are ≥ 1024. | off |
+| C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` whose UID is not 0 (compared as an integer, so `000:0` is root), its `EXPOSE` ports are ≥ 1024, and it copies licence notices into `/usr/share/doc/` (or `hardening.yaml` gives `notices_none_reason`). | off |
 | C07 | `hardening.yaml` matches the schema. Every `cap_add` and exception has a `reason`. `read_only: false` has a reason. Every `egress.build` host and every `build_bases` entry with `verify: none` has a reason. Exceptions have an unexpired `expires`. | off |
 | C08 | Every `ARG *_VERSION` has a `# renovate:` annotation on the line above. In Mode S, `APP_COMMIT` is present and 40 hex. There are no version-like literals in `RUN` `curl`/`git clone` URLs. | off |
 | C09 | Ignore files: every Trivy entry has `statement` and `expired_at`, is not expired, and expires at most 90 days after its last change (via `git log`). The Grype id set equals the Trivy id set, and every Grype rule has a `reason`. | off |

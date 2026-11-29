@@ -12,6 +12,15 @@ RUN git clone --depth 1 --branch "${APP_VERSION}" https://github.com/traefik/who
  && test "$(git rev-parse HEAD)" = "${APP_COMMIT}" \
  && go mod download \
  && go build -trimpath -ldflags=-s -o /out/whoami .
+# Licence notices of everything linked into the binary (STANDARD 9.1): module LICENSE/NOTICE files plus the Go toolchain's.
+RUN mkdir -p /out/licenses \
+ && go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' . | sort -u | while read -r path dir; do \
+      for f in "${dir}"/LICENSE* "${dir}"/COPYING* "${dir}"/NOTICE*; do \
+        if [ -f "${f}" ]; then install -D -m 0444 "${f}" "/out/licenses/${path}/$(basename "${f}")"; fi; \
+      done; \
+    done \
+ && install -D -m 0444 "$(go env GOROOT)/LICENSE" /out/licenses/golang-go/LICENSE \
+ && test -f /out/licenses/github.com/gorilla/websocket/LICENSE
 
 FROM dhi.io/static:20250419@sha256:a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c
 ARG APP_VERSION
@@ -23,6 +32,7 @@ LABEL org.opencontainers.image.source="https://github.com/D10Scot/hardened-image
       org.opencontainers.image.revision="${APP_COMMIT}"
 COPY --from=build --chown=65532:65532 --chmod=0555 /out/whoami /usr/local/bin/whoami
 COPY --from=build --chown=65532:65532 /src/LICENSE /usr/share/doc/whoami/LICENSE
+COPY --from=build --chown=65532:65532 /out/licenses/ /usr/share/doc/whoami/third-party/
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/whoami"]

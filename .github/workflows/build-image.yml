@@ -185,7 +185,7 @@ jobs:
           mkdir -p out
           docker buildx build --platform "$PLATFORM" --provenance=false --sbom=false \
             --build-arg "SOURCE_DATE_EPOCH=$SDE" \
-            --output "type=oci,dest=out/image.tar,rewrite-timestamp=true" \
+            --output "type=oci,dest=out/image.tar,rewrite-timestamp=true,compression=gzip,force-compression=true" \
             --file "src/$DOCKERFILE" "src/$CONTEXT"
           python -I central/scripts/scan_tools.py digests out/image.tar | tee out/meta.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -245,6 +245,14 @@ jobs:
           echo "platform_digests=$pd" >> "$GITHUB_OUTPUT"
           echo "archive_sha256=$sh" >> "$GITHUB_OUTPUT"
           { echo "### Scanned archives"; echo '```json'; echo "$pd"; echo "$sh"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Unpack the verified archives as OCI layouts (Trivy and Grype read directories)
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+        run: |
+          for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
+            mkdir -p "oci/$arch"
+            tar -xf "art/image-$arch/image.tar" -C "oci/$arch"
+          done
       - name: Ignore-file expiry and consistency
         working-directory: src
         env:
@@ -266,8 +274,8 @@ jobs:
         run: |
           for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
             echo "== trivy $arch"
-            docker run --rm -v "$PWD/art:/art:ro" -v "$PWD/src/$CONTEXT/.trivyignore.yaml:/cfg/.trivyignore.yaml:ro" \
-              "$TRIVY_IMAGE" image --input "/art/image-$arch/image.tar" --scanners vuln \
+            docker run --rm -v "$PWD/oci:/oci:ro" -v "$PWD/src/$CONTEXT/.trivyignore.yaml:/cfg/.trivyignore.yaml:ro" \
+              "$TRIVY_IMAGE" image --input "/oci/$arch" --scanners vuln \
               --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --ignorefile /cfg/.trivyignore.yaml --format table
           done
       - name: Grype gate (fixable HIGH+ fails)
@@ -277,8 +285,8 @@ jobs:
         run: |
           for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
             echo "== grype $arch"
-            docker run --rm -v "$PWD/art:/art:ro" -v "$PWD/src/$CONTEXT/.grype.yaml:/cfg/.grype.yaml:ro" \
-              "$GRYPE_IMAGE" "oci-archive:/art/image-$arch/image.tar" --fail-on high --only-fixed -c /cfg/.grype.yaml -o table
+            docker run --rm -v "$PWD/oci:/oci:ro" -v "$PWD/src/$CONTEXT/.grype.yaml:/cfg/.grype.yaml:ro" \
+              "$GRYPE_IMAGE" "oci-dir:/oci/$arch" --fail-on high --only-fixed -c /cfg/.grype.yaml -o table
           done
       - name: Reporting pass, all severities, SARIF (non-gating)
         if: always()
@@ -287,7 +295,7 @@ jobs:
         run: |
           mkdir -p sarif
           for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
-            docker run --rm -v "$PWD/art:/art:ro" -v "$PWD/sarif:/out" "$TRIVY_IMAGE" image --input "/art/image-$arch/image.tar" \
+            docker run --rm -v "$PWD/oci:/oci:ro" -v "$PWD/sarif:/out" "$TRIVY_IMAGE" image --input "/oci/$arch" \
               --scanners vuln --format sarif --output "/out/trivy-$arch.sarif" --exit-code 0 || true
           done
       - name: Upload SARIF (amd64)

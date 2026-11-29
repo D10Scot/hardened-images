@@ -368,12 +368,12 @@ class Checker:
             self.add("C11", "docs/known-defects.md", 1, f"Deviations rows {sorted(rows)} do not match hardening.yaml exceptions {sorted(exc)}")
 
     # ---- C12 (online)
-    def c12(self, token: str) -> None:
+    def c12(self, token: str, required: set[str] | None = None) -> None:
         slug = self.slug
         if not slug:
             self.add("C12", "-", 0, "no repo slug for the online ruleset check (pass --slug)")
             return
-        required = {"pr / result", "lint / result"}
+        required = required or {"pr / result", "lint / result"}
         repo = api(f"repos/{slug}", token)
         if repo.get("__error"):
             self.add("C12", "-", 0, f"cannot read repo {slug}: {repo['__error']}")
@@ -451,6 +451,7 @@ def main() -> int:
     ap.add_argument("--online", action="store_true", help="C03 reachability of central SHAs (needs GITHUB_TOKEN)")
     ap.add_argument("--rulesets", action="store_true", help="C12 ruleset/settings (needs a token that can read repo admin settings)")
     ap.add_argument("--slug")
+    ap.add_argument("--required-checks", help="comma list overriding the C12 required checks (the central repo uses 'ci / result')")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     ap.add_argument("--today")
     a = ap.parse_args()
@@ -466,7 +467,7 @@ def main() -> int:
             if a.online:
                 c.c03_online(tok)
             if a.rulesets:
-                c.c12(tok)
+                c.c12(tok, set(a.required_checks.split(",")) if a.required_checks else None)
     if a.format == "json":
         print(json.dumps(c.findings, indent=2))
     else:

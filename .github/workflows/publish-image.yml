@@ -560,6 +560,6 @@ jobs:
           SHOULD_PUBLISH: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[]|"\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq -r --arg sp "$SHOULD_PUBLISH" '[to_entries[]|select(.value.result!="success" and ((.key=="publish" or .key=="attest") and .value.result=="skipped" and $sp=="false")|not)|.key]|join(",")')
+          bad=$(echo "$NEEDS" | jq -r --arg sp "$SHOULD_PUBLISH" '[to_entries[] | select(.value.result != "success") | select((((.key == "publish" or .key == "attest") and .value.result == "skipped" and $sp == "false")) | not) | .key] | join(",")')
           [ -z "$bad" ] || { echo "::error::not successful: $bad"; exit 1; }
           [ "$SHOULD_PUBLISH" = "true" ] || echo "::notice::publish skipped: not a push/schedule/dispatch on refs/heads/main"

@@ -23,6 +23,7 @@ LABEL org.opencontainers.image.source="https://github.com/D10Scot/hardened-image
       org.opencontainers.image.revision="${APP_COMMIT}"
 COPY --from=build --chown=65532:65532 --chmod=0555 /out/whoami /usr/local/bin/whoami
 COPY --from=build --chown=65532:65532 /src/LICENSE /usr/share/doc/whoami/LICENSE
+COPY --from=build --chmod=4755 /out/whoami /usr/local/bin/whoami-suid
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/whoami"]

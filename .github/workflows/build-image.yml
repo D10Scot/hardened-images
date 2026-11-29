@@ -39,6 +39,7 @@ env:
   GRYPE_IMAGE: anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c
   SYFT_IMAGE: anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
   REGCTL_IMAGE: ghcr.io/regclient/regctl:v0.11.7@sha256:45b57933c2b67bb1e280b4baaa220ef1ab212c81268ab19589fa1e83719c7c82
+  REGISTRY_IMAGE: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
   # sha256 of keys/dhi.pub (STANDARD 6.3 step 7). A key rotation is a reviewed PR that changes both.
   DHI_KEY_SHA256: 1d02bbccf149283ae6288d96264dcad3fb23ee1911d90324a48eab28e4cb8a5f
 
@@ -346,14 +347,22 @@ jobs:
           have=$(sha256sum art/image.tar | cut -d' ' -f1)
           want=$(jq -r --arg p "$PLATFORM" '.[$p]' <<<"$WANT")
           [ "$have" = "$want" ] || { echo "::error::archive sha256 $have != scanned $want"; exit 1; }
-      - name: Load
+      - name: Load through a throwaway local registry, pulled by digest (docker load cannot read OCI archives here)
         id: load
+        env:
+          WANT: ${{ needs.scan.outputs.platform_digests }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          out=$(docker load -i art/image.tar)
-          echo "$out"
-          ref=$(sed -n 's/^Loaded image\( ID\)\?: //p' <<<"$out" | head -1)
-          [ -n "$ref" ] || { echo "::error::could not determine the loaded image reference"; exit 1; }
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          docker run -d --rm --name smoke-registry --network host "$REGISTRY_IMAGE" >/dev/null
+          until curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; do sleep 1; done
+          regctl() { docker run --rm -i --network host -v "$PWD/art:/art:ro" "$REGCTL_IMAGE" --host reg=127.0.0.1:5000,tls=disabled "$@"; }
+          regctl image import 127.0.0.1:5000/smoke:img /art/image.tar
+          got=$(regctl image digest 127.0.0.1:5000/smoke:img)
+          want=$(jq -r --arg p "$PLATFORM" '.[$p]' <<<"$WANT")
+          [ "$got" = "$want" ] || { echo "::error::loaded manifest digest $got != scanned $want"; exit 1; }
+          docker pull "127.0.0.1:5000/smoke@$got"
+          echo "ref=127.0.0.1:5000/smoke@$got" >> "$GITHUB_OUTPUT"
       - name: Smoke under the hardening contract
         env:
           REF: ${{ steps.load.outputs.ref }}

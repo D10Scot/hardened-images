@@ -2,12 +2,20 @@
 
 Central supply-chain repository for the `D10Scot/<app>-hardened` container images.
 
-It holds the single specification ([STANDARD.md](STANDARD.md)), the implementation plan
-([PLAN.md](PLAN.md)), the reusable GitHub Actions workflows that build, scan, sign and
-attest every image, the shared Renovate preset, the conformance checker and the templates
-for new image repositories.
+Status: draft v0.2. **No SLSA level is claimed yet.** The pipeline is designed for SLSA Build L3 but publish, sign and
+attest have not been observed (they only run from `main`; see [docs/known-defects.md](docs/known-defects.md) KD-003).
 
-Status: draft v0.1. Nothing here has published a signed image yet, so no SLSA level is
-claimed. See [docs/known-defects.md](docs/known-defects.md) for what is not yet observed.
+| Path | What |
+| --- | --- |
+| [STANDARD.md](STANDARD.md), [PLAN.md](PLAN.md) | The specification and the implementation plan. |
+| `.github/workflows/build-image.yml` | Reusable: verify DHI bases, build natively per arch to OCI archives, scan (Trivy + Grype), smoke under hardened flags. No write scopes. PR entry point. |
+| `.github/workflows/publish-image.yml` | Reusable, **generated** from `build-image.yml` by `scripts/gen-workflows.py`; adds publish, cosign, provenance and SBOM attestations. The signer identity. |
+| `.github/workflows/lint-image.yml`, `rescan-image.yml` | Reusable lint and weekly rescan for image repos. |
+| `checker/` | Conformance checker C01 to C12 with a mutation test per check (`python -I -m unittest discover -s checker/tests`). |
+| `renovate/image.json` | Shared Renovate preset. |
+| `templates/` | Canonical caller workflows and doc skeletons; `scripts/render.py` renders them. |
+| `fixture/` | A conformant Mode S image repo (traefik/whoami) built by this repo's own CI. |
+| `keys/dhi.pub` | DHI public key, hash-pinned in the workflows. |
 
-Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+Maintainer helpers: `scripts/pin.sh` resolves action and image pins with tools. Report vulnerabilities as described in
+[SECURITY.md](SECURITY.md).

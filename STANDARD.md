@@ -1,6 +1,6 @@
 # Hardened images standard
 
-Status: draft v0.1, 2026-11-29. This document is the specification that every
+Status: draft v0.2, 2026-11-29 (v0.2 records what the first central CI runs sampled; see section 16). This document is the specification that every
 `D10Scot/<app>-hardened` repository and the central `D10Scot/hardened-images` repository
 must meet. The conformance checker (section 13) enforces it mechanically wherever it can.
 Where this file and an image repo disagree, this file wins until it is amended by a PR
@@ -169,7 +169,8 @@ Each reusable job then narrows them. Job order:
 | `build` (matrix: platform) | native per arch | `contents: read` | `docker buildx build` to an **OCI archive**. Records the per-platform manifest digest and the archive SHA-256 as job outputs. Uploads the archive with `actions/upload-artifact` (retention 7 days). Uses DHI creds for base pulls only. | Push, or hold `id-token` or `packages: write`. |
 | `scan` (matrix: platform) | ubuntu-24.04 | `contents: read`, `security-events: write` | Trivy + Grype on the archive (section 7), SARIF upload, the expiry check on the ignore files, and the setuid/setgid scan of the image filesystem. | Push or sign. |
 | `smoke` (matrix: platform) | native per arch | `contents: read` | Loads the archive and runs it under the hardening contract (section 9.3), then runs `tests/smoke.sh` if present. | Hold secrets. |
-| `publish` (in `publish-image.yml` only) | ubuntu-24.04 | `contents: read`, `packages: write`, `id-token: write`, `attestations: write`, `artifact-metadata: write` | Only when the publish condition in 4.1 holds. Downloads the archives and checks each SHA-256 against the `build` outputs. After the push it asserts that each pushed platform manifest digest equals the `build` job's digest output. Pushes the **exact scanned archives** by digest with a pinned `regctl` or `crane`, so no rebuild happens. Creates the index, applies tags, signs, generates the SBOMs and attests (section 8). | Run `docker build`, run any caller-supplied file, or check out caller code beyond `hardening.yaml`. |
+| `publish` (in `publish-image.yml` only) | ubuntu-24.04 | `contents: read`, `packages: write` | Only when the publish condition in 4.1 holds. Downloads the archives and checks each SHA-256 against the `scan` outputs. Pushes the **exact scanned archives** with a pinned `regctl` container, asserts each pushed platform manifest digest equals the scanned digest, creates the index and applies tags. | Run `docker build`, run any caller-supplied file, check out caller code, or hold `id-token`. |
+| `attest` (matrix: index and each platform; `publish-image.yml` only) | ubuntu-24.04 | `contents: read`, `packages: write`, `id-token: write`, `attestations: write`, `artifact-metadata: write` | Cosign signs each digest, attests provenance, and for each platform generates SPDX and CycloneDX SBOMs with syft from the published archive and attests them (section 8). Holds the signing scope but does not push images or run caller code. | Check out caller code. |
 | `result` | ubuntu-24.04 | none | `if: always()`. In `build-image.yml` it fails unless every job is `success`. In `publish-image.yml` it fails unless the nested build passed and `publish` is `success`, where `publish` may be `skipped` only when the publish condition is false. The PR-side `result` is the required status check. | — |
 
 Workflow-level `permissions: {}`. Every job starts with
@@ -184,7 +185,7 @@ Workflow-level `permissions: {}`. Every job starts with
   host.
 - `smoke` uses `egress-policy: audit`, because the app may phone home.
 
-Each block list is sampled in audit mode first (PLAN task C6). Each `actions/checkout` sets
+Each block list is sampled in audit mode first (PLAN task C6). Until then every job runs in `audit` (KD-005). Each `actions/checkout` sets
 `persist-credentials: false`.
 
 The design rule: **the bytes that were scanned and smoke-tested are the bytes that are
@@ -767,7 +768,7 @@ pending forever, and the PR hangs (the Dispatcharr lesson).
 
 **Location:** `D10Scot/hardened-images/checker/`. It is Python 3, standard library
 plus PyYAML installed from a hash-locked `checker/requirements.txt`, and runs in a
-digest-pinned DHI Python image. `lint-image.yml` runs it against the image repo. The
+digest-pinned DHI Python image. `lint-image.yml` runs it against the image repo, on the runner's Python with hash-locked PyYAML (deviation KD-002: dhi.io refuses anonymous pulls and lint takes no secrets). The
 central `ci.yml` runs it against fixtures.
 
 **Interface:** `python -I checker/check.py --repo <path> [--online] [--format text|json]`.
@@ -829,3 +830,27 @@ The central repo is held to the same standard as the image repos, adapted to it.
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |
 | A-1 | The SAN and check-name shapes in 8.2 and 12.2 are PROVISIONAL, and so is the nested `./` resolution in section 4. | Confirmed in PLAN C1. |
 | A-2 | harden-runner `block` mode works on `ubuntu-24.04-arm` (not stated by upstream). | Use audit mode on arm64 until sampled (PLAN C6). |
+
+---
+
+## 16. Sampled facts recorded by the first central CI runs (2026-11-29)
+
+These replace assumptions above where they conflict.
+
+- **Check names.** A job in a reusable-workflow call reports as `<caller job> / <called job>` (observed `fixture / result`,
+  `fixture / scan`). A plain job reports under its `name:`. The central required check is `ci / result` (job `name:`),
+  GitHub Actions app id 15368. Image repos' `pr / result` and `lint / result` follow the same rule but are not yet observed.
+- **Central checkout inside a reusable workflow.** `job.workflow_repository` and `job.workflow_sha` exist in the job context
+  of reusable-workflow jobs (same-repo call observed). The workflows use them to check out the central scripts at the exact
+  workflow commit. The cross-repo case is unobserved (KD-007), which is why `publish-image.yml` is generated with the build
+  jobs copied in (section 4 fallback) rather than nesting `./` calls.
+- **DHI attestations.** Statements are bare in-toto v0.1 JSON (no DSSE envelope); `subject[].digest` is `{sha256: <hex>}`.
+  The attestation signatures verify with `keys/dhi.pub` but usually have no Rekor entry (KD-001). `dhi.io/golang:1.25-dev`
+  at sha256:e9446ede... has a VSA with `verificationResult: FAILED`; the gate rejects it.
+- **Archives.** buildx `type=oci` archives keep each base layer's compression (zstd for DHI layers). The build forces gzip
+  (`compression=gzip,force-compression=true`). Trivy `--input` and Grype need an unpacked OCI layout directory, not the tar.
+  `docker load` cannot read the archive on hosted runners, so smoke imports it into a throwaway local registry with regctl
+  (digest preserved, asserted) and pulls it by digest. `regctl image import`, `index create` and `image copy` preserve digests
+  (sampled against a local registry).
+- **Fixture.** `traefik/whoami` v1.12.0 was rejected by the scan gate (fixable HIGH in x/net, x/text, grpc), so the fixture
+  pins v1.11.0.

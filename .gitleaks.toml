@@ -4,4 +4,5 @@ useDefault = true
 [allowlist]
 description = "DHI_KEY_SHA256 is the public SHA-256 of keys/dhi.pub, not a credential"
 regexTarget = "line"
-regexes = ['''DHI_KEY_SHA256: [0-9a-f]{64}''']
+# The second entry is the same public hash passed as `--expected-key-sha256` in checker/tests (commit 3d9950f onward).
+regexes = ['''DHI_KEY_SHA256: [0-9a-f]{64}''', '''--expected-key-sha256", "1d02bbccf149283ae6288d96264dcad3fb23ee1911d90324a48eab28e4cb8a5f"''']

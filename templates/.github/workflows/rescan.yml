@@ -12,6 +12,3 @@ jobs:
       issues: write
     uses: D10Scot/hardened-images/.github/workflows/rescan-image.yml@{{sha}}  # {{tag}}
     with: { image: {{image}} }
-    secrets:
-      DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
-      DHI_TOKEN: ${{ secrets.DHI_TOKEN }}

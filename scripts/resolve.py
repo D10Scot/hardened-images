@@ -53,9 +53,13 @@ def main() -> None:
         die(f"Dockerfile:{ln} unsupported construct (parser differential risk): {why}")
     if not df.stages:
         die("Dockerfile has no FROM")
+    if not df.syntax or not hlib.SYNTAX_RE.fullmatch(df.syntax):
+        die(f"Dockerfile:{df.syntax_line or 1} `# syntax=` must be docker/dockerfile:<tag>@sha256:<64hex>, got {df.syntax!r}")
+    final = df.stages[-1].image
+    if not FULL_REF.match(final) or hlib.registry_of(final) != "dhi.io" or hlib.stage_ref(df, final, len(df.stages) - 1, index_ok=False) is not None:
+        die(f"Dockerfile:{df.stages[-1].line} the final stage must be FROM a tag@sha256 pinned dhi.io image, got {final!r}")
     bases, seen = [], set()
-    names = {s.name for s in df.stages if s.name}
-    refs = [(s.line, s.image, "final" if s is df.stages[-1] else "build") for s in df.stages if s.image not in names]
+    refs = [(s.line, s.image, "final" if s is df.stages[-1] else "build") for _, s in hlib.from_image_stages(df)]
     refs += [(ln, r, "copy") for ln, r in hlib.copy_from_images(df)]
     refs += [(ln, r, "mount") for ln, r in hlib.mount_from_images(df)]
     for ln, src, why in hlib.add_remote_unpinned(df):
@@ -90,13 +94,16 @@ def main() -> None:
         "version": tagver,
         "tags": json.dumps([tagver, f"{tagver}-{short}", "latest"]),
         "short_tag": f"{tagver}-{short}",
-        "bases": json.dumps(bases),
         "dhi_bases": json.dumps([b["ref"] for b in bases if b["registry"] == "dhi.io"]),
         "non_dhi_bases": json.dumps([b for b in bases if b["registry"] != "dhi.io"]),
         "platforms": ",".join(platforms),
         "matrix": json.dumps([{"platform": p, "runner": RUNNERS[p], "arch": p.split("/")[1]} for p in platforms]),
         "egress_build": json.dumps(egress),
         "mode": mode,
+        "bases": json.dumps(bases),
+        "syntax": df.syntax,
+        "final_base": final,
+        "remote_adds": json.dumps(hlib.remote_adds(df)),
         "source_date_epoch": os.environ.get("SOURCE_DATE_EPOCH", "0"),
     }
     sink = os.environ.get("GITHUB_OUTPUT")

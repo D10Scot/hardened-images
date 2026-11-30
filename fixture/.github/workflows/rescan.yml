@@ -12,6 +12,3 @@ jobs:
       issues: write
     uses: D10Scot/hardened-images/.github/workflows/rescan-image.yml@0000000000000000000000000000000000000000  # v0.0.0
     with: { image: hardened-fixture }
-    secrets:
-      DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
-      DHI_TOKEN: ${{ secrets.DHI_TOKEN }}

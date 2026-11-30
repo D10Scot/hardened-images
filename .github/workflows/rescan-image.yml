@@ -10,11 +10,6 @@ on:
       image:
         type: string
         required: true
-    secrets:
-      DHI_USERNAME:
-        required: true
-      DHI_TOKEN:
-        required: true
 
 permissions: {}
 

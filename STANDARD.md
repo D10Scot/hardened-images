@@ -232,7 +232,7 @@ on, with a plain output format so findings fail the job), gitleaks over full his
 and the conformance checker (section 13). Each tool runs as a digest-pinned container
 (never a tool fetched or built at run time from a mutable tag, so `zizmor-action` and `rhysd/actionlint` are not used). It has a `result` aggregate job.
 
-`rescan-image.yml` takes the input `image` and the same DHI secrets. Its jobs are:
+`rescan-image.yml` takes the input `image` and no secrets (it pulls only our own published image with `GITHUB_TOKEN`). Its jobs are:
 
 - `scan`, with `contents: read` and `packages: read`. It resolves the current digest of
   every published rolling tag and first verifies our own signature on it (as a
@@ -685,7 +685,7 @@ default.
 | `renovate.json` | Exactly section 10.1. Extra `packageRules` may only **tighten** the policy (C04). |
 | `.github/workflows/build.yml` | Canonical template (12.2). |
 | `.github/workflows/lint.yml` | Canonical: `on: pull_request` + `push: main`, `permissions: {}`, a single job calling `lint-image.yml@<sha>` with `permissions: contents: read`. |
-| `.github/workflows/rescan.yml` | Canonical: `schedule` + `workflow_dispatch`, `permissions: {}`. The job grants `contents: read`, `packages: read`, `issues: write` and passes DHI secrets by name. |
+| `.github/workflows/rescan.yml` | Canonical: `schedule` + `workflow_dispatch`, `permissions: {}`. The job grants `contents: read`, `packages: read`, `issues: write` and passes no secrets. |
 | `.trivyignore.yaml`, `.grype.yaml` | Section 7.1. Always present. |
 | `docs/SLSA.md` | Section 8.4. |
 | `docs/VERIFY.md` | The section 8.3 commands with `<app>` substituted, the expected signer identity stated in words, and the DHI base verification command for consumers who want to go one level down. |
@@ -865,3 +865,19 @@ These replace assumptions above where they conflict.
   (sampled against a local registry).
 - **Fixture.** `traefik/whoami` v1.12.0 was rejected by the scan gate (fixable HIGH in x/net, x/text, grpc), so the fixture
   pins v1.11.0.
+- **Deviation from the round-2 recommendation (BuildKit parser replacement), review 3.** Review 2 recommended replacing the
+  hand-written Dockerfile parser with BuildKit's own. We kept the hand parser (`checker/hlib.py`) as a pre-build, fail-closed
+  gate: it records `unsupported` for every construct it cannot read as BuildKit does (continuations ending `\\`, non-keyword
+  lines, ONBUILD, extra or non-`# syntax=` directives, quoted or expanded ADD sources, malformed git refs) and callers refuse the
+  file. It is no longer the publish-path boundary. That boundary is BuildKit's own record: the build runs with
+  `BUILDKIT_SYNTAX=<resolved pinned ref>` and `BUILDX_METADATA_PROVENANCE=max`, and `scan_tools.py buildcheck` then requires every
+  provenance material to be a gated base, the pinned frontend, or a declared checksum/commit-pinned ADD, the archive to be the
+  build's `containerimage.digest`, and the image's `rootfs.diff_ids` to start with the verified final base's. Why not the BuildKit
+  parser: it is a Go library with no stable CLI to call from the checker, and a post-build ground-truth check also covers
+  differentials in BuildKit itself. Cost: code in an unverified image named through a parser differential can run inside the
+  BuildKit sandbox (no secrets, no push scope) before `buildcheck` fails the job (KD-014).
+- **BuildKit materials (sampled on v0.35.1, 2026-11-30).** The metadata file's `buildx.build.provenance.materials` lists
+  `pkg:docker/...` image sources with `digest.sha256` (unpinned images included, with the resolved index digest), http(s) ADD
+  sources with the content sha256, and git ADD sources with `digest.sha1`. A git material's `uri` keeps the fragment exactly as
+  written in the Dockerfile (`...git#<commit>`), it is not stripped. The in-file `# SYNTAX=` directive is ignored when
+  `BUILDKIT_SYNTAX` is set, but a second `# syntax=` directive or a `//` line still fails the build.

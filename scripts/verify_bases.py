@@ -78,7 +78,23 @@ def fetch_manifest(repo: str, digest: str, tok: str, what: str) -> dict:
     return json.loads(raw)
 
 
-def gate_dhi(ref: str, platforms: list[str], key: str, builder_prefix: str, level: str, basic: str, allow_missing_tlog: bool) -> None:
+def fetch_diff_ids(repo: str, platform_digest: str, tok: str, what: str) -> list[str]:
+    """rootfs.diff_ids of a platform manifest. Manifest and config blob bytes are each hash-checked against the digest asked for."""
+    mf = fetch_manifest(repo, platform_digest, tok, f"{what} platform manifest")
+    cfg = mf.get("config") or {}
+    cdig = cfg.get("digest", "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", cdig):
+        raise Gate(f"{what}: platform manifest {platform_digest} has no usable config digest")
+    blob = http(f"{REG}/v2/{repo}/blobs/{cdig}", tok)
+    if "sha256:" + sha256_hex(blob) != cdig:
+        raise Gate(f"{what}: config blob digest mismatch: served bytes hash to sha256:{sha256_hex(blob)}, not {cdig}")
+    ids = ((json.loads(blob).get("rootfs") or {}).get("diff_ids"))
+    if not isinstance(ids, list) or not ids or not all(isinstance(x, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", x) for x in ids):
+        raise Gate(f"{what}: config {cdig} has no usable rootfs.diff_ids")
+    return ids
+
+
+def gate_dhi(ref: str, platforms: list[str], key: str, builder_prefix: str, level: str, basic: str, allow_missing_tlog: bool, diff_ids: dict[str, list[str]] | None = None) -> None:
     m = REF_RE.match(ref)
     if not m:
         raise Gate(f"not a pinned dhi.io ref: {ref}")
@@ -93,6 +109,8 @@ def gate_dhi(ref: str, platforms: list[str], key: str, builder_prefix: str, leve
         if len(cands) != 1:
             raise Gate(f"{ref}: expected one {plat} manifest, found {len(cands)}")
         p = cands[0]["digest"]
+        if diff_ids is not None:
+            diff_ids[plat] = fetch_diff_ids(repo, p, tok, f"{ref} {plat}")
         refs = json.loads(http(f"{REG}/v2/{repo}/referrers/{p}", tok, accept=ACCEPT)).get("manifests", [])
         found: dict[str, str] = {}
         for r in refs:
@@ -166,6 +184,8 @@ def main() -> int:
     ap.add_argument("--builder-prefix", default="https://github.com/docker-hardened-images/")
     ap.add_argument("--level", default="SLSA_BUILD_LEVEL_3")
     ap.add_argument("--allow-missing-tlog", action="store_true", help="accept key-verified signatures with no Rekor entry (known defect KD-001)")
+    ap.add_argument("--final-base", help="the final stage's pinned dhi.io ref; its per-platform rootfs.diff_ids are written to --diff-ids-out")
+    ap.add_argument("--diff-ids-out", help="file for {platform: [diff_ids]} of --final-base (consumed by scan_tools buildcheck)")
     ap.add_argument("--hardening", default="hardening.yaml")
     ap.add_argument("--summary-file")
     a = ap.parse_args()
@@ -175,9 +195,17 @@ def main() -> int:
             raise Gate(f"keys/dhi.pub sha256 {actual} != pinned {a.expected_key_sha256} (key changed; rotation needs a reviewed PR)")
         basic = base64.b64encode(f"{os.environ['DHI_USERNAME']}:{os.environ['DHI_TOKEN']}".encode()).decode()
         plats = [p for p in a.platforms.split(",") if p]
-        for ref in json.loads(a.dhi_bases):
-            gate_dhi(ref, plats, a.key, a.builder_prefix, a.level, basic, a.allow_missing_tlog)
+        if bool(a.final_base) != bool(a.diff_ids_out):
+            raise Gate("--final-base and --diff-ids-out go together")
+        dhi_bases = json.loads(a.dhi_bases)
+        if a.final_base and a.final_base not in dhi_bases:
+            raise Gate(f"final base {a.final_base} is not among the verified dhi.io bases")
+        final_ids: dict[str, list[str]] = {}
+        for ref in dhi_bases:
+            gate_dhi(ref, plats, a.key, a.builder_prefix, a.level, basic, a.allow_missing_tlog, final_ids if ref == a.final_base else None)
         gate_non_dhi(json.loads(a.non_dhi_bases), Path(a.hardening))
+        if a.diff_ids_out:
+            Path(a.diff_ids_out).write_text(json.dumps(final_ids, sort_keys=True))
         rc = 0
     except Gate as e:
         print(f"::error::verify-bases: {e}")

@@ -291,14 +291,229 @@ class Resolve(unittest.TestCase):
         r = run_resolve(FIX.replace("WORKDIR /src\n", f"WORKDIR /src\nADD --checksum=sha256:{'b' * 64} https://example.com/tool.tar.gz /tmp/\n"))
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    # ---- review 3: parser differentials and the declared outputs of the post-build gate
+    def test_outputs_declare_syntax_final_base_bases_and_remote_adds(self):
+        sha, commit = "b" * 64, "c" * 40
+        r = run_resolve(FIX.replace("WORKDIR /src\n", f"WORKDIR /src\nADD --checksum=sha256:{sha} https://example.com/t.tgz /tmp/\nADD https://github.com/traefik/whoami.git#{commit} /w\n"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+        self.assertEqual(out["syntax"], "docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183")
+        self.assertEqual(out["final_base"], "dhi.io/static:20250419@sha256:a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c")
+        self.assertEqual(json.loads(out["remote_adds"]), [{"kind": "http", "url": "https://example.com/t.tgz", "sha256": sha}, {"kind": "git", "url": "https://github.com/traefik/whoami.git", "commit": commit}])
+        self.assertEqual({b["role"] for b in json.loads(out["bases"])}, {"build", "final"})
+
+    def test_mutation_syntax_directive_missing_dies(self):
+        r = run_resolve(FIX.split("\n", 1)[1])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("`# syntax=` must be docker/dockerfile:<tag>@sha256:<64hex>", r.stderr)
+
+    def test_mutation_syntax_directive_unpinned_dies(self):
+        r = run_resolve(FIX.replace("docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183", "docker/dockerfile:1", 1))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("`# syntax=` must be", r.stderr)
+
+    def test_mutation_final_stage_not_dhi_dies(self):
+        r = run_resolve(FIX.replace("FROM dhi.io/static:20250419@", f"FROM {ALPINE.split('@')[0]}@", 1).replace("a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c", "a" * 64))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the final stage must be FROM a tag@sha256 pinned dhi.io image", r.stderr)
+
+    def test_r3_double_backslash_then_from_is_unsupported(self):
+        r = run_resolve(FIX.replace("WORKDIR /src\n", "WORKDIR /src\nENV X=a\\\\\nFROM busybox:latest\n"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("two or more backslashes", r.stderr)
+
+    def test_r3_tab_after_from_is_read_as_a_stage_and_must_be_pinned(self):
+        r = run_resolve(FIX.replace("\nFROM dhi.io/static:", "\nFROM\tbusybox:latest\nRUN true\n\nFROM dhi.io/static:").replace("USER 65532", "COPY --from=1 /etc/alpine-release /x\nUSER 65532", 1))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("base is not tag@sha256 pinned: 'busybox:latest'", r.stderr)
+
+    def test_r3_stage_named_like_its_base_image_is_an_unpinned_image(self):
+        r = run_resolve(FIX.replace("\nFROM dhi.io/static:", "\nFROM golang AS golang\nCOPY --from=golang /x /y\n\nFROM dhi.io/static:"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("base is not tag@sha256 pinned: 'golang'", r.stderr)
+
+    def test_r3_stage_named_like_its_base_image_without_any_copy_is_an_unpinned_image(self):
+        r = run_resolve(FIX.replace("\nFROM dhi.io/static:", "\nFROM golang AS golang\nRUN true\n\nFROM dhi.io/static:"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("base is not tag@sha256 pinned: 'golang'", r.stderr)
+
+    def test_r3_uppercase_syntax_directive_is_unsupported(self):
+        r = run_resolve("# SYNTAX=evil/frontend\n" + FIX)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("parser directive `SYNTAX=` is not modelled", r.stderr)
+
+    def test_r3_blank_line_in_continuation_folds_the_next_from_so_final_base_is_what_buildkit_builds(self):
+        """BuildKit folds `COPY l /l \\`, blank, `FROM x` into one COPY, so the last stage is the golang -dev stage, not static."""
+        GO = "dhi.io/golang:1.26-dev@sha256:1b67e5ba98ad99ef3822ff47ee24e01ce5a15c00985006730361eab247dd8a27"
+        ST = "dhi.io/static:20250419@sha256:a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c"
+        head = FIX.split("\n", 1)[0] + "\nARG APP_VERSION=v1.0.0\n"
+        r = run_resolve(head + f"FROM {GO} AS build\nCOPY l /l \\\n\nFROM {ST}\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+        self.assertTrue(out["final_base"].startswith("dhi.io/golang:1.26-dev@"), out["final_base"])
+
+    def test_r3_slash_slash_syntax_directive_is_unsupported(self):
+        r = run_resolve("// syntax=evil\n" + FIX)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("`//` parser directive", r.stderr)
+
+    def test_r3_add_url_built_from_an_arg_or_quoted_is_unsupported(self):
+        for add in ("ARG S=https\nADD ${S}://example.com/a.tar /a\n", 'ADD "https://example.com/a.tar" /a\n'):
+            r = run_resolve(FIX.replace("WORKDIR /src\n", "WORKDIR /src\n" + add))
+            self.assertEqual(r.returncode, 1, add)
+            self.assertIn("contains `$`, a quote or a backslash", r.stderr)
+
+    def test_r3_add_git_with_two_fragments_is_unpinned(self):
+        r = run_resolve(FIX.replace("WORKDIR /src\n", "WORKDIR /src\nADD https://github.com/traefik/whoami.git#main:" + "a" * 40 + "#" + "a" * 40 + " /s\n"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git source is not pinned to a 40-hex commit", r.stderr)
+
 
 class HlibParsing(unittest.TestCase):
     def test_mount_flags_are_read_only_before_the_command(self):
         sys.path.insert(0, str(ROOT / "checker"))
         import hlib
 
-        df = hlib.parse_dockerfile(f"FROM a@sha256:{'0' * 64} AS s\nRUN echo --mount=from=evil:1 x\nRUN --mount=type=cache,target=/c --mount=from=s,target=/d true\nRUN --mount=type=bind,from=0,target=/e true\n")
+        df = hlib.parse_dockerfile(f"FROM a@sha256:{'0' * 64} AS s\nFROM a@sha256:{'0' * 64} AS t\nRUN echo --mount=from=evil:1 x\nRUN --mount=type=cache,target=/c --mount=from=s,target=/d true\nRUN --mount=type=bind,from=0,target=/e true\n")
         self.assertEqual(hlib.mount_from_images(df), [])
+
+    def parse(self, text):
+        sys.path.insert(0, str(ROOT / "checker"))
+        import hlib
+
+        return hlib, hlib.parse_dockerfile(text)
+
+    PIN = "a@sha256:" + "0" * 64
+
+    def test_r3_continuation_skips_blank_and_comment_lines_like_buildkit(self):
+        hlib, df = self.parse(f"FROM {self.PIN}\nCOPY l /l \\\n\n# c\nFROM {self.PIN}\n")
+        self.assertEqual(len(df.stages), 1)
+        self.assertEqual(df.stages[0].instrs[0].args, f"l /l FROM {self.PIN}")
+        self.assertEqual(df.unsupported, [])
+
+    def test_r3_comment_inside_continuation_does_not_end_it(self):
+        hlib, df = self.parse(f"FROM {self.PIN}\nRUN true \\\n# c\n&& echo ok\n")
+        self.assertEqual([i.op for i in df.instrs], ["FROM", "RUN"])
+        self.assertEqual(df.unsupported, [])
+
+    def test_r3_stage_ref_rules(self):
+        hlib, df = self.parse(f"FROM {self.PIN} AS One\nFROM {self.PIN} AS two\nCOPY --from=one /a /b\nCOPY --from=0 /a /b\nCOPY --from=1 /a /b\nCOPY --from=two /a /b\nCOPY --from=2 /a /b\n")
+        self.assertEqual(hlib.stage_ref(df, "one", 1), 0)
+        self.assertEqual(hlib.stage_ref(df, "ONE", 1), 0)
+        self.assertIsNone(hlib.stage_ref(df, "one", 0))
+        self.assertIsNone(hlib.stage_ref(df, "1", 1))
+        self.assertEqual(hlib.stage_ref(df, "0", 1), 0)
+        self.assertIsNone(hlib.stage_ref(df, "0", 1, index_ok=False))
+        self.assertEqual([r for _, r in hlib.copy_from_images(df)], ["1", "two", "2"])
+
+    def test_r3_unknown_keyword_and_ws_split(self):
+        hlib, df = self.parse("FROM\tx\nFROM\x0by\n")
+        self.assertEqual([s.image for s in df.stages], ["x", "y"])
+        hlib, df = self.parse("FROM a\nFROMX b\n")
+        self.assertTrue(any("not a Dockerfile instruction keyword" in w for _, w in df.unsupported))
+
+    def test_r3_text_is_split_on_newline_only(self):
+        hlib, df = self.parse("FROM a\nLABEL x=1\x0cFROM evil\n")
+        self.assertEqual(len(df.stages), 1)
+        self.assertTrue(df.unsupported)
+
+    def test_r3_syntax_directive_value_and_leading_block_only(self):
+        hlib, df = self.parse("# syntax=docker/dockerfile:1@sha256:" + "0" * 64 + "\nFROM a\n# syntax=late\n")
+        self.assertEqual(df.syntax, "docker/dockerfile:1@sha256:" + "0" * 64)
+        self.assertEqual(df.unsupported, [])
+
+    def test_r3_add_parsing(self):
+        hlib, df = self.parse('FROM a\nADD --chown=1:1 ./local.tar /x\nADD ["./a b.tar", "/x"]\n')
+        self.assertEqual(df.unsupported, [])
+        _, srcs, _ = hlib.parse_add(df.instrs[1])
+        self.assertEqual(srcs, ["./local.tar"])
+        _, srcs, _ = hlib.parse_add(df.instrs[2])
+        self.assertEqual(srcs, ["./a b.tar"])
+        for bad in ("ADD foo:bar /x", "ADD a\\ b /x", "ADD onlyone"):
+            self.assertTrue(self.parse("FROM a\n" + bad + "\n")[1].unsupported, bad)
+
+    def test_r3_remote_adds_declared(self):
+        c = "d" * 40
+        hlib, df = self.parse(f"FROM a\nADD --checksum=sha256:{'e' * 64} https://x.example/t.tgz /t\nADD https://h.example/r.git#{c}:sub /g\nADD ssh://h.example/r.git#{c} /g2\n")
+        self.assertEqual(hlib.add_remote_unpinned(df), [])
+        self.assertEqual(hlib.remote_adds(df), [{"kind": "http", "url": "https://x.example/t.tgz", "sha256": "e" * 64}, {"kind": "git", "url": "https://h.example/r.git", "commit": c}, {"kind": "git", "url": "ssh://h.example/r.git", "commit": c}])
+
+
+# ---------------------------------------------------------------- build wiring (review 3)
+class BuildWiring(unittest.TestCase):
+    """The build job feeds BuildKit's own record to buildcheck; none of it may be wired through `${{ }}` inside `run:`."""
+
+    def build_job(self, fn):
+        return yaml.safe_load((WF / fn).read_text())["jobs"]["build"]
+
+    def test_build_job_wiring_in_both_workflows(self):
+        for fn in ("build-image.yml", "publish-image.yml"):
+            steps = self.build_job(fn)["steps"]
+            names = [s.get("name", s.get("uses", "")) for s in steps]
+            bx = next(s for s in steps if str(s.get("uses", "")).startswith("docker/setup-buildx-action@"))
+            self.assertEqual(bx["with"]["driver-opts"], "image=${{ env.BUILDKIT_IMAGE }}", fn)
+            b = next(s for s in steps if str(s.get("name", "")).startswith("Build to an OCI archive"))
+            self.assertEqual(b["env"]["BUILDX_METADATA_PROVENANCE"], "max", fn)
+            self.assertIn('--build-arg "BUILDKIT_SYNTAX=$SYNTAX"', b["run"], fn)
+            self.assertIn("--metadata-file out/build-meta.json", b["run"], fn)
+            self.assertIn("--provenance=false", b["run"], fn)
+            c = next(s for s in steps if str(s.get("name", "")).startswith("Post-build gate"))
+            self.assertLess(steps.index(b), steps.index(c), fn)
+            self.assertLess(steps.index(c), next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/upload-artifact@")), f"{fn}: buildcheck must run before upload")
+            for step in (b, c):
+                self.assertNotIn("${{", step["run"], f"{fn}: expressions go through env:, never into run:")
+            for k, want in (("BASES", "outputs.bases"), ("SYNTAX", "outputs.syntax"), ("REMOTE_ADDS", "outputs.remote_adds"), ("FINAL_DIFF_IDS", "needs.verify-bases.outputs.final_diff_ids")):
+                self.assertIn(want, c["env"][k], f"{fn}: {k}")
+            for flag in ("--metadata", "--archive", "--platform", "--bases", "--syntax", "--remote-adds", "--final-diff-ids"):
+                self.assertIn(flag, c["run"], fn)
+
+    def test_buildkit_is_pinned_by_digest_and_visible_to_the_pin_scan(self):
+        t = (WF / "build-image.yml").read_text()
+        m = re.search(r"^  BUILDKIT_IMAGE: (moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64})$", t, re.M)
+        self.assertTrue(m, "BUILDKIT_IMAGE must be image:tag@sha256")
+        self.assertIn(m.group(1), (WF / "publish-image.yml").read_text())
+        self.assertEqual(mutable_tool_problems([WF / "build-image.yml"]), [])
+        self.assertTrue(any(f == ".github/workflows/build-image.yml" for f in renovate_sets(ROOT, json.loads((ROOT / "renovate.json").read_text()))[1][0][0]))
+
+    def test_mutation_unpinned_buildkit_image_is_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.yml"
+            p.write_text("env:\n  BUILDKIT_IMAGE: moby/buildkit:v0.35.1\n")
+            self.assertTrue(any("not <image>:<tag>@sha256" in x for x in mutable_tool_problems([p])))
+
+    def test_verify_bases_exports_the_final_diff_ids(self):
+        job = yaml.safe_load((WF / "build-image.yml").read_text())["jobs"]["verify-bases"]
+        self.assertEqual(job["outputs"]["final_diff_ids"], "${{ steps.diffids.outputs.final_diff_ids }}")
+        gate = next(s for s in job["steps"] if s.get("name") == "DHI attestation gate")
+        self.assertIn('--final-base "$FINAL_BASE" --diff-ids-out', gate["run"])
+        self.assertIn("needs.resolve.outputs.final_base", gate["env"]["FINAL_BASE"])
+
+    def test_resolve_job_exports_what_buildcheck_needs(self):
+        outs = yaml.safe_load((WF / "build-image.yml").read_text())["jobs"]["resolve"]["outputs"]
+        for k in ("bases", "syntax", "final_base", "remote_adds"):
+            self.assertEqual(outs[k], "${{ steps.r.outputs." + k + " }}")
+
+
+class RescanWithoutSecrets(unittest.TestCase):
+    def test_rescan_declares_and_passes_no_dhi_secret(self):
+        for p in (WF / "rescan-image.yml", ROOT / "templates/.github/workflows/rescan.yml", ROOT / "fixture/.github/workflows/rescan.yml"):
+            self.assertNotIn("DHI_", p.read_text(), p.name)
+            self.assertNotIn("secrets:", p.read_text().replace("secrets.GITHUB_TOKEN", ""), p.name)
+
+
+class CiVerifyFixtureIdentity(unittest.TestCase):
+    def test_same_repo_call_asserts_refs_heads_main_after_printing_the_identity(self):
+        t = (WF / "ci.yml").read_text()
+        loose = "publish-image\\.yml@.*$'"
+        exact = "publish-image\\.yml@refs/heads/main$'"
+        self.assertIn(loose, t)
+        self.assertIn(exact, t)
+        self.assertLess(t.index(loose), t.index(exact), "print the identity first, then assert it")
+        self.assertNotIn("publish-image\\.yml@[0-9a-f]{40}$", t, "ci verify-fixture is a same-repo call; the SHA form is the consumer's (hlib.verify_block)")
+        sys.path.insert(0, str(ROOT / "checker"))
+        import hlib
+
+        self.assertIn("publish-image\\.yml@[0-9a-f]{{40}}$".replace("{{", "{").replace("}}", "}"), hlib.verify_block("x", "o/r"))
 
 
 # ---------------------------------------------------------------- smoke assertions (B2)

@@ -52,6 +52,9 @@ env:
   SYFT_IMAGE: anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
   REGCTL_IMAGE: ghcr.io/regclient/regctl:v0.11.7@sha256:45b57933c2b67bb1e280b4baaa220ef1ab212c81268ab19589fa1e83719c7c82
   REGISTRY_IMAGE: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+  # BuildKit itself, pinned so the provenance `materials` format that scan_tools buildcheck reads cannot drift
+  # under us (sampled on v0.35.1, 2026-11-30). Passed to setup-buildx as driver-opts image=.
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
   # sha256 of keys/dhi.pub (STANDARD 6.3 step 7). A key rotation is a reviewed PR that changes both.
   DHI_KEY_SHA256: 1d02bbccf149283ae6288d96264dcad3fb23ee1911d90324a48eab28e4cb8a5f
 
@@ -71,6 +74,10 @@ jobs:
       egress_build: ${{ steps.r.outputs.egress_build }}
       mode: ${{ steps.r.outputs.mode }}
       source_date_epoch: ${{ steps.sde.outputs.epoch }}
+      bases: ${{ steps.r.outputs.bases }}
+      syntax: ${{ steps.r.outputs.syntax }}
+      final_base: ${{ steps.r.outputs.final_base }}
+      remote_adds: ${{ steps.r.outputs.remote_adds }}
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
@@ -116,6 +123,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      final_diff_ids: ${{ steps.diffids.outputs.final_diff_ids }}
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
@@ -153,6 +162,7 @@ jobs:
       - name: DHI attestation gate
         working-directory: src
         env:
+          FINAL_BASE: ${{ needs.resolve.outputs.final_base }}
           DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
           DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
           DHI_BASES: ${{ needs.resolve.outputs.dhi_bases }}
@@ -165,7 +175,11 @@ jobs:
           python -I "$GITHUB_WORKSPACE/central/scripts/verify_bases.py" \
             --dhi-bases "$DHI_BASES" --non-dhi-bases "$NON_DHI_BASES" --platforms "$PLATFORMS" \
             --key "$GITHUB_WORKSPACE/central/keys/dhi.pub" --expected-key-sha256 "$DHI_KEY_SHA256" \
+            --final-base "$FINAL_BASE" --diff-ids-out "$RUNNER_TEMP/final-diff-ids.json" \
             --hardening "$CONTEXT/hardening.yaml" --allow-missing-tlog --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Export the verified final base's layer diff_ids (checked after the build by buildcheck)
+        id: diffids
+        run: echo "final_diff_ids=$(jq -c . "$RUNNER_TEMP/final-diff-ids.json")" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [resolve, verify-bases]
@@ -198,6 +212,8 @@ jobs:
           path: central
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: dhi.io
@@ -215,13 +231,29 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
           CONTEXT: ${{ inputs.context }}
           SDE: ${{ needs.resolve.outputs.source_date_epoch }}
+          # The caller's `# syntax=` line is not trusted: BUILDKIT_SYNTAX overrides every in-file directive with the
+          # digest-pinned frontend resolve checked. BUILDX_METADATA_PROVENANCE=max makes the metadata file list every
+          # source BuildKit resolved, even with --provenance=false; buildcheck (next step) compares it with what was gated.
+          SYNTAX: ${{ needs.resolve.outputs.syntax }}
+          BUILDX_METADATA_PROVENANCE: max
         run: |
           mkdir -p out
           docker buildx build --platform "$PLATFORM" --provenance=false --sbom=false \
-            --build-arg "SOURCE_DATE_EPOCH=$SDE" \
+            --build-arg "SOURCE_DATE_EPOCH=$SDE" --build-arg "BUILDKIT_SYNTAX=$SYNTAX" \
+            --metadata-file out/build-meta.json \
             --output "type=oci,dest=out/image.tar,rewrite-timestamp=true,compression=gzip,force-compression=true" \
             --file "src/$DOCKERFILE" "src/$CONTEXT"
           python -I central/scripts/scan_tools.py digests out/image.tar | tee out/meta.json
+      - name: Post-build gate - BuildKit fetched only what was gated (KD-014)
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BASES: ${{ needs.resolve.outputs.bases }}
+          SYNTAX: ${{ needs.resolve.outputs.syntax }}
+          REMOTE_ADDS: ${{ needs.resolve.outputs.remote_adds }}
+          FINAL_DIFF_IDS: ${{ needs.verify-bases.outputs.final_diff_ids }}
+        run: |
+          python -I central/scripts/scan_tools.py buildcheck --metadata out/build-meta.json --archive out/image.tar \
+            --platform "$PLATFORM" --bases "$BASES" --syntax "$SYNTAX" --remote-adds "$REMOTE_ADDS" --final-diff-ids "$FINAL_DIFF_IDS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: image-${{ matrix.arch }}

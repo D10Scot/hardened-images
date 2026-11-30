@@ -129,11 +129,21 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$DIGEST" ] || { echo "::error::no published digest"; exit 1; }
+          # Identity of a same-repo call. This job's fixture calls ./.github/workflows/publish-image.yml in the SAME
+          # repository, so the certificate SAN ends `@refs/heads/main` (the caller's ref). A consumer in another
+          # repo calls this workflow by commit SHA (`uses: ...@<40hex>`) and sees `@<40hex>`: that is the form
+          # hlib.verify_block (docs/VERIFY.md) asserts. Do not copy one form into the other.
+          # 1. Print the identity fields WITHOUT asserting them (loose regexp), so a wrong assertion below is diagnosable.
           cosign verify "$IMAGE@$DIGEST" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@[0-9a-f]{40}$' \
+            --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@.*$' \
+            -o json | jq '.[0].optional | {Subject, Issuer, githubWorkflowRepository, githubWorkflowRef, githubWorkflowTrigger, githubWorkflowSha}'
+          # 2. Assert the exact same-repo form.
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@refs/heads/main$' \
             --certificate-github-workflow-repository D10Scot/hardened-images \
-            --certificate-github-workflow-ref refs/heads/main -o json | jq '.[0].optional | {Subject, Issuer, githubWorkflowRepository, githubWorkflowRef, githubWorkflowTrigger, githubWorkflowSha}' 
+            --certificate-github-workflow-ref refs/heads/main > /dev/null
           gh attestation verify "oci://$IMAGE@$DIGEST" --repo D10Scot/hardened-images \
             --signer-workflow D10Scot/hardened-images/.github/workflows/publish-image.yml \
             --source-ref refs/heads/main --deny-self-hosted-runners --format json | jq '.[0].verificationResult.signature.certificate | {subjectAlternativeName, sourceRepositoryURI, sourceRepositoryRef, runnerEnvironment, buildSignerURI}'

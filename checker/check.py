@@ -102,13 +102,12 @@ class Checker:
         df = self.dockerfile
         if df is None:
             return
-        if not (df.syntax and df.syntax.startswith("docker/dockerfile:") and hlib.DIGEST_RE.search(df.syntax)):
+        if not (df.syntax and hlib.SYNTAX_RE.fullmatch(df.syntax)):
             self.add("C02", "Dockerfile", df.syntax_line or 1, f"# syntax= frontend not digest-pinned: {df.syntax or '(missing)'}")
         for ln, why in df.unsupported:
             self.add("C02", "Dockerfile", ln, f"unsupported Dockerfile construct (parser differential risk): {why}")
-        names = {s.name for s in df.stages if s.name}
-        for s in df.stages:
-            if s.image in names or s.image == "scratch":
+        for _, s in hlib.from_image_stages(df):
+            if s.image == "scratch":
                 continue
             if not hlib.DIGEST_RE.search(s.image):
                 self.add("C02", "Dockerfile", s.line, f"FROM not digest-pinned: {s.image} (tag only)" if ":" in s.image else f"FROM not digest-pinned: {s.image}")

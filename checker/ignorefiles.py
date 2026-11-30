@@ -37,6 +37,8 @@ def check(trivy: Path, grype: Path, today: dt.date) -> list[tuple[str, str, int,
             gdata = d
     tids: set[str] = set()
     if tdata is not None:
+        if isinstance(tdata, dict) and set(tdata) - {"vulnerabilities"}:
+            out.append((trivy.name, "schema", 0, f"unknown top-level key(s) {sorted(map(str, set(tdata) - {'vulnerabilities'}))}: only `vulnerabilities:` is allowed (other Trivy ignore sections would suppress findings the expiry and consistency rules do not see)"))
         entries = (tdata or {}).get("vulnerabilities") if isinstance(tdata, dict) else None
         if entries is None:
             out.append((trivy.name, "schema", 0, "top-level `vulnerabilities:` list is required"))
@@ -53,6 +55,8 @@ def check(trivy: Path, grype: Path, today: dt.date) -> list[tuple[str, str, int,
                 out.append((trivy.name, "expired", 0, f"{cid}: exception expired on {exp} (today {today}); Trivy would silently stop honouring it"))
     gids: set[str] = set()
     if gdata is not None:
+        if isinstance(gdata, dict) and set(gdata) - {"ignore"}:
+            out.append((grype.name, "schema", 0, f"unknown top-level key(s) {sorted(map(str, set(gdata) - {'ignore'}))}: only `ignore:` is allowed (other Grype config keys, for example `fail-on-severity` or `only-fixed`, would change the gate itself)"))
         rules = (gdata or {}).get("ignore") if isinstance(gdata, dict) else None
         if rules is None:
             out.append((grype.name, "schema", 0, "top-level `ignore:` list is required"))

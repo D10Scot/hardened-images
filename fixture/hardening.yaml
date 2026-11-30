@@ -1,0 +1,20 @@
+mode: S
+user: "65532:65532"
+read_only: true
+writable: []
+cap_add: []
+ports:
+  - 8080
+smoke:
+  ready:
+    http: "http://127.0.0.1:8080/health"
+    expect_status: 200
+  timeout_seconds: 60
+  env: {}
+egress:
+  build:
+    - {host: github.com, reason: "git clone of the upstream tag (commit verified against APP_COMMIT)"}
+    - {host: proxy.golang.org, reason: "go module download (go.sum verified, GOFLAGS=-mod=readonly)"}
+    - {host: sum.golang.org, reason: "Go checksum database"}
+build_bases: []
+exceptions: []

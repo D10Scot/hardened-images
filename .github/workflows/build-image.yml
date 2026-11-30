@@ -1,0 +1,460 @@
+name: build-image
+
+# Reusable workflow (STANDARD 4): verify bases -> build -> scan -> smoke. Holds no id-token and no
+# packages scope, so a read-only PR caller can use it. Publishing lives in publish-image.yml.
+# Callers pin this file by commit SHA. Do not edit publish-image.yml by hand: scripts/gen-workflows.py
+# regenerates it from this file's jobs (everything between the `jobs:` line and the final `result` job).
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image name without registry, for example sonarr
+        type: string
+        required: true
+      dockerfile:
+        type: string
+        default: Dockerfile
+      context:
+        type: string
+        default: .
+      platforms:
+        type: string
+        default: linux/amd64,linux/arm64
+    secrets:
+      DHI_USERNAME:
+        required: true
+      DHI_TOKEN:
+        required: true
+    outputs:
+      platform-digests:
+        description: JSON object of platform to manifest digest (always set)
+        value: ${{ jobs.scan.outputs.platform_digests }}
+
+permissions: {}
+
+env:
+  # Tool images, each resolved to a digest with scripts/pin.sh (STANDARD 7).
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  GRYPE_IMAGE: anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c
+  SYFT_IMAGE: anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+  REGCTL_IMAGE: ghcr.io/regclient/regctl:v0.11.7@sha256:45b57933c2b67bb1e280b4baaa220ef1ab212c81268ab19589fa1e83719c7c82
+  REGISTRY_IMAGE: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+  # BuildKit itself, pinned so the provenance `materials` format that scan_tools buildcheck reads cannot drift
+  # under us (sampled on v0.35.1, 2026-11-30). Passed to setup-buildx as driver-opts image=.
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+  # sha256 of keys/dhi.pub (STANDARD 6.3 step 7). A key rotation is a reviewed PR that changes both.
+  DHI_KEY_SHA256: 1d02bbccf149283ae6288d96264dcad3fb23ee1911d90324a48eab28e4cb8a5f
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.r.outputs.version }}
+      tags: ${{ steps.r.outputs.tags }}
+      short_tag: ${{ steps.r.outputs.short_tag }}
+      dhi_bases: ${{ steps.r.outputs.dhi_bases }}
+      non_dhi_bases: ${{ steps.r.outputs.non_dhi_bases }}
+      matrix: ${{ steps.r.outputs.matrix }}
+      platforms: ${{ steps.r.outputs.platforms }}
+      egress_build: ${{ steps.r.outputs.egress_build }}
+      mode: ${{ steps.r.outputs.mode }}
+      source_date_epoch: ${{ steps.sde.outputs.epoch }}
+      bases: ${{ steps.r.outputs.bases }}
+      syntax: ${{ steps.r.outputs.syntax }}
+      final_base: ${{ steps.r.outputs.final_base }}
+      remote_adds: ${{ steps.r.outputs.remote_adds }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: D10Scot/hardened-images
+          ref: ${{ job.workflow_sha }}
+          path: central
+          persist-credentials: false
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Commit time for SOURCE_DATE_EPOCH
+        id: sde
+        run: echo "epoch=$(git -C src log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+      - name: Resolve
+        id: r
+        working-directory: src
+        env:
+          IMAGE: ${{ inputs.image }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          PLATFORMS: ${{ inputs.platforms }}
+          SHA: ${{ github.sha }}
+        run: python -I "$GITHUB_WORKSPACE/central/scripts/resolve.py" --image "$IMAGE" --context "$CONTEXT" --dockerfile "$DOCKERFILE" --platforms "$PLATFORMS" --sha "$SHA"
+
+  verify-bases:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      final_diff_ids: ${{ steps.diffids.outputs.final_diff_ids }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: D10Scot/hardened-images
+          ref: ${{ job.workflow_sha }}
+          path: central
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DHI_USERNAME }}
+          password: ${{ secrets.DHI_TOKEN }}
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: DHI attestation gate
+        working-directory: src
+        env:
+          FINAL_BASE: ${{ needs.resolve.outputs.final_base }}
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+          DHI_BASES: ${{ needs.resolve.outputs.dhi_bases }}
+          NON_DHI_BASES: ${{ needs.resolve.outputs.non_dhi_bases }}
+          PLATFORMS: ${{ needs.resolve.outputs.platforms }}
+          CONTEXT: ${{ inputs.context }}
+        # --allow-missing-tlog: DHI signs with a key and most of its attestation signatures have no Rekor
+        # entry (sampled 2026-11-29; known defect KD-001). The key signature is still verified.
+        run: |
+          python -I "$GITHUB_WORKSPACE/central/scripts/verify_bases.py" \
+            --dhi-bases "$DHI_BASES" --non-dhi-bases "$NON_DHI_BASES" --platforms "$PLATFORMS" \
+            --key "$GITHUB_WORKSPACE/central/keys/dhi.pub" --expected-key-sha256 "$DHI_KEY_SHA256" \
+            --final-base "$FINAL_BASE" --diff-ids-out "$RUNNER_TEMP/final-diff-ids.json" \
+            --hardening "$CONTEXT/hardening.yaml" --allow-missing-tlog --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Export the verified final base's layer diff_ids (checked after the build by buildcheck)
+        id: diffids
+        run: echo "final_diff_ids=$(jq -c . "$RUNNER_TEMP/final-diff-ids.json")" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [resolve, verify-bases]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: D10Scot/hardened-images
+          ref: ${{ job.workflow_sha }}
+          path: central
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DHI_USERNAME }}
+          password: ${{ secrets.DHI_TOKEN }}
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build to an OCI archive (native arch, no QEMU, no in-image provenance)
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          SDE: ${{ needs.resolve.outputs.source_date_epoch }}
+          # The caller's `# syntax=` line is not trusted: BUILDKIT_SYNTAX overrides every in-file directive with the
+          # digest-pinned frontend resolve checked. BUILDX_METADATA_PROVENANCE=max makes the metadata file list every
+          # source BuildKit resolved, even with --provenance=false; buildcheck (next step) compares it with what was gated.
+          SYNTAX: ${{ needs.resolve.outputs.syntax }}
+          BUILDX_METADATA_PROVENANCE: max
+        run: |
+          mkdir -p out
+          docker buildx build --platform "$PLATFORM" --provenance=false --sbom=false \
+            --build-arg "SOURCE_DATE_EPOCH=$SDE" --build-arg "BUILDKIT_SYNTAX=$SYNTAX" \
+            --metadata-file out/build-meta.json \
+            --output "type=oci,dest=out/image.tar,rewrite-timestamp=true,compression=gzip,force-compression=true" \
+            --file "src/$DOCKERFILE" "src/$CONTEXT"
+          python -I central/scripts/scan_tools.py digests out/image.tar | tee out/meta.json
+      - name: Post-build gate - BuildKit fetched only what was gated (KD-014)
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BASES: ${{ needs.resolve.outputs.bases }}
+          SYNTAX: ${{ needs.resolve.outputs.syntax }}
+          REMOTE_ADDS: ${{ needs.resolve.outputs.remote_adds }}
+          FINAL_DIFF_IDS: ${{ needs.verify-bases.outputs.final_diff_ids }}
+        run: |
+          python -I central/scripts/scan_tools.py buildcheck --metadata out/build-meta.json --archive out/image.tar \
+            --platform "$PLATFORM" --bases "$BASES" --syntax "$SYNTAX" --remote-adds "$REMOTE_ADDS" --final-diff-ids "$FINAL_DIFF_IDS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: out/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+  scan:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      platform_digests: ${{ steps.d.outputs.platform_digests }}
+      archive_sha256: ${{ steps.d.outputs.archive_sha256 }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: D10Scot/hardened-images
+          ref: ${{ job.workflow_sha }}
+          path: central
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: image-*
+          path: art
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Digests of the exact archives (these bytes are what gets smoke-tested and published)
+        id: d
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+        run: |
+          pd='{}'; sh='{}'
+          for row in $(jq -c '.[]' <<<"$MATRIX"); do
+            plat=$(jq -r .platform <<<"$row"); arch=$(jq -r .arch <<<"$row")
+            now=$(python -I central/scripts/scan_tools.py digests "art/image-$arch/image.tar")
+            rec=$(cat "art/image-$arch/meta.json")
+            [ "$now" = "$rec" ] || { echo "::error::archive for $plat changed between build and scan: build recorded $rec, scan computed $now"; exit 1; }
+            pd=$(jq -c --arg p "$plat" --arg d "$(jq -r .manifest_digest <<<"$now")" '.[$p]=$d' <<<"$pd")
+            sh=$(jq -c --arg p "$plat" --arg d "$(jq -r .archive_sha256 <<<"$now")" '.[$p]=$d' <<<"$sh")
+          done
+          echo "platform_digests=$pd" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$sh" >> "$GITHUB_OUTPUT"
+          { echo "### Scanned archives"; echo '```json'; echo "$pd"; echo "$sh"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Unpack the verified archives as OCI layouts (Trivy and Grype read directories)
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+        run: |
+          for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
+            mkdir -p "oci/$arch"
+            tar -xf "art/image-$arch/image.tar" -C "oci/$arch"
+          done
+      - name: Ignore-file expiry and consistency
+        working-directory: src
+        env:
+          CONTEXT: ${{ inputs.context }}
+        run: python -I "$GITHUB_WORKSPACE/central/scripts/scan_tools.py" expiry --trivy "$CONTEXT/.trivyignore.yaml" --grype "$CONTEXT/.grype.yaml"
+      - name: Filesystem contract (no setuid/setgid, no shell or package manager)
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
+            echo "== $arch"
+            python -I central/scripts/scan_tools.py fscheck "art/image-$arch/image.tar" --hardening "src/$CONTEXT/hardening.yaml"
+          done
+      - name: Trivy gate (fixable HIGH/CRITICAL fails)
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
+            echo "== trivy $arch"
+            docker run --rm -v "$PWD/oci:/oci:ro" -v "$PWD/src/$CONTEXT/.trivyignore.yaml:/cfg/.trivyignore.yaml:ro" \
+              "$TRIVY_IMAGE" image --input "/oci/$arch" --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --ignorefile /cfg/.trivyignore.yaml --format table
+          done
+      - name: Grype gate (fixable HIGH+ fails)
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
+            echo "== grype $arch"
+            docker run --rm -v "$PWD/oci:/oci:ro" -v "$PWD/src/$CONTEXT/.grype.yaml:/cfg/.grype.yaml:ro" \
+              "$GRYPE_IMAGE" "oci-dir:/oci/$arch" --fail-on high --only-fixed -c /cfg/.grype.yaml -o table
+          done
+      - name: Reporting pass, all severities, SARIF (non-gating)
+        if: always()
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+        run: |
+          mkdir -p sarif
+          for arch in $(jq -r '.[].arch' <<<"$MATRIX"); do
+            docker run --rm -v "$PWD/oci:/oci:ro" -v "$PWD/sarif:/out" "$TRIVY_IMAGE" image --input "/oci/$arch" \
+              --scanners vuln --format sarif --output "/out/trivy-$arch.sarif" --exit-code 0 || true
+          done
+      - name: Upload SARIF (amd64)
+        if: always() && hashFiles('sarif/trivy-amd64.sarif') != ''
+        continue-on-error: true  # reporting only; fork PRs have no security-events scope
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          sarif_file: sarif/trivy-amd64.sarif
+          category: trivy-${{ inputs.image }}-amd64
+
+  smoke:
+    needs: [resolve, scan]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+      - name: Assert the central checkout identity (T7)
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          [ "$WF_REPO" = D10Scot/hardened-images ] || { echo "::error::job.workflow_repository is '$WF_REPO', expected D10Scot/hardened-images"; exit 1; }
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::job.workflow_sha is not 40 hex: '$WF_SHA'"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: D10Scot/hardened-images
+          ref: ${{ job.workflow_sha }}
+          path: central
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: art
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Archive is the scanned archive
+        env:
+          WANT: ${{ needs.scan.outputs.archive_sha256 }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          have=$(sha256sum art/image.tar | cut -d' ' -f1)
+          want=$(jq -r --arg p "$PLATFORM" '.[$p]' <<<"$WANT")
+          [ "$have" = "$want" ] || { echo "::error::archive sha256 $have != scanned $want"; exit 1; }
+      - name: Load through a throwaway local registry, pulled by digest (docker load cannot read OCI archives here)
+        id: load
+        env:
+          WANT: ${{ needs.scan.outputs.platform_digests }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name smoke-registry --network host "$REGISTRY_IMAGE" >/dev/null
+          until curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; do sleep 1; done
+          regctl() { docker run --rm -i --network host -v "$PWD/art:/art:ro" "$REGCTL_IMAGE" --host reg=127.0.0.1:5000,tls=disabled "$@"; }
+          regctl image import 127.0.0.1:5000/smoke:img /art/image.tar
+          got=$(regctl image digest 127.0.0.1:5000/smoke:img)
+          want=$(jq -r --arg p "$PLATFORM" '.[$p]' <<<"$WANT")
+          [ "$got" = "$want" ] || { echo "::error::loaded manifest digest $got != scanned $want"; exit 1; }
+          docker pull "127.0.0.1:5000/smoke@$got"
+          echo "ref=127.0.0.1:5000/smoke@$got" >> "$GITHUB_OUTPUT"
+      - name: Smoke under the hardening contract
+        env:
+          REF: ${{ steps.load.outputs.ref }}
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          set -o pipefail
+          python -I central/scripts/smoke.py --hardening "src/$CONTEXT/hardening.yaml" --image "$REF" --smoke-script "src/$CONTEXT/tests/smoke.sh" | tee smoke.log
+      - name: Smoke summary
+        if: always()
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          [ -f smoke.log ] || exit 0
+          { echo "### smoke ($PLATFORM)"; echo '```'; cat smoke.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  result:
+    if: always()
+    needs: [resolve, verify-bases, build, scan, smoke]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[]|"\(.key): \(.value.result)"'
+          bad=$(echo "$NEEDS" | jq -r '[to_entries[]|select(.value.result!="success")|.key]|join(",")')
+          [ -z "$bad" ] || { echo "::error::not successful: $bad"; exit 1; }

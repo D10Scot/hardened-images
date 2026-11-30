@@ -1,0 +1,5 @@
+rules:
+  # zizmor suggests a `$/...` self-repository syntax that actionlint (1.7.12) rejects and that GitHub's
+  # reusable-workflow docs do not describe. ci.yml calls its own workflows with the documented `./` form.
+  self-repository:
+    disable: true

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "docker:pinDigests"
+  ],
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prHourlyLimit": 0,
+  "packageRules": [
+    {
+      "description": "Actions wait 14 days and are reviewed by a human",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "minimumReleaseAge": "14 days",
+      "automerge": false
+    },
+    {
+      "description": "Never silently re-point an action SHA within the same tag",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "pinDigest"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Tool and base images referenced in workflows: digest bumps are reviewed here",
+      "matchDatasources": [
+        "docker"
+      ],
+      "automerge": false
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Tool images pinned as `image:tag@sha256:...` in workflow env blocks (every workflow that carries one, the generated publish-image.yml included, so a bump lands in one branch and gen-workflows --check stays green)",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/(ci|build-image|lint-image|rescan-image|publish-image)\\.yml$/"
+      ],
+      "matchStrings": [
+        "[A-Z_]+_IMAGE: (?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "cosign release passed to sigstore/cosign-installer (same file set as the tool images plus workflows-src)",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/(ci|build-image|rescan-image|publish-image)\\.yml$/",
+        "/^workflows-src/.+\\.yml$/"
+      ],
+      "matchStrings": [
+        "cosign-release: (?<currentValue>v[0-9][^\\s]*)"
+      ],
+      "depNameTemplate": "sigstore/cosign",
+      "datasourceTemplate": "github-releases"
+    }
+  ],
+  "ignorePaths": [
+    "fixture/**",
+    "templates/**"
+  ],
+  "github-actions": {
+    "managerFilePatterns": [
+      "/(^|/)(workflow-templates|\\.(?:github|gitea|forgejo)/(?:workflows|actions))/.+\\.ya?ml$/",
+      "/^workflows-src/.+\\.ya?ml$/"
+    ]
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"]
+}

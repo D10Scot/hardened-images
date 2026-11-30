@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Conformance checker for D10Scot/<app>-hardened repositories (STANDARD 13).
+
+  python -I checker/check.py --repo PATH [--online] [--slug OWNER/NAME] [--format text|json]
+
+Exit 0: conformant. Exit 1: findings. Each finding is `<ID> <file>:<line> <message>`.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hlib  # noqa: E402
+import ignorefiles  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES = ROOT / "templates"
+DEFAULT_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+PRESET_RE = re.compile(r"^github>D10Scot/hardened-images//renovate/image#v\d+\.\d+\.\d+$")
+SHA_COMMENT_RE = re.compile(r"^[^#]*uses:\s*(\S+)@([0-9a-f]{40})\s+#\s*v\d+(\.\d+)*\S*")
+INTEGRATION_ACTIONS = 15368
+REQUIRED_FILES = [
+    "Dockerfile", "hardening.yaml", "renovate.json", ".github/workflows/build.yml", ".github/workflows/lint.yml",
+    ".github/workflows/rescan.yml", ".trivyignore.yaml", ".grype.yaml", "docs/SLSA.md", "docs/VERIFY.md",
+    "docs/known-defects.md", "SECURITY.md", "README.md", "LICENSE",
+]
+ALLOWED_FINAL_OPS = {"COPY", "ENV", "USER", "WORKDIR", "EXPOSE", "LABEL", "ENTRYPOINT", "CMD", "HEALTHCHECK", "VOLUME", "STOPSIGNAL", "ARG"}
+DEFECT_HEADER = "| ID | Defect | Evidence (file:line or run URL) | Impact | Status | Since |"
+
+
+class Checker:
+    def __init__(self, root: Path, slug: str | None, today: dt.date):
+        self.root, self.today = root, today
+        self.findings: list[dict] = []
+        self.slug = slug
+        self._h: dict | None = None
+        self._df: hlib.Dockerfile | None = None
+
+    def add(self, cid: str, file: str, line: int, msg: str) -> None:
+        self.findings.append({"id": cid, "file": file, "line": line, "message": msg})
+
+    def read(self, rel: str) -> str | None:
+        p = self.root / rel
+        return p.read_text() if p.is_file() else None
+
+    @property
+    def hardening(self) -> dict:
+        if self._h is None:
+            try:
+                self._h = yaml.safe_load(self.read("hardening.yaml") or "") or {}
+            except yaml.YAMLError:
+                self._h = {}
+        return self._h
+
+    @property
+    def dockerfile(self) -> hlib.Dockerfile | None:
+        if self._df is None and self.read("Dockerfile") is not None:
+            self._df = hlib.parse_dockerfile(self.read("Dockerfile"))
+        return self._df
+
+    def build_info(self) -> tuple[str | None, str | None, str | None]:
+        """(image, sha, tag) read from the build.yml caller."""
+        t = self.read(".github/workflows/build.yml") or ""
+        img = re.search(r"image:\s*([a-z0-9][a-z0-9-]*)\s*\}", t)
+        sha = re.search(r"@([0-9a-f]{40})\s+#\s*(v\S+)", t)
+        return (img.group(1) if img else None, sha.group(1) if sha else None, sha.group(2) if sha else None)
+
+    # ---- C01
+    def c01(self) -> None:
+        for f in REQUIRED_FILES:
+            if not (self.root / f).is_file():
+                self.add("C01", f, 0, f"required file missing: {f}")
+        readme, slsa = self.read("README.md"), self.read("docs/SLSA.md")
+        image = self.build_info()[0]
+        if readme is None:
+            return
+        mode = self.hardening.get("mode")
+        if mode and not re.search(rf"\*\*Mode:\*\*\s*{mode}\b", readme):
+            self.add("C01", "README.md", 1, f"README does not state the mode (`**Mode:** {mode}`)")
+        claim = next((l.strip().lstrip("- ") for l in (slsa or "").splitlines() if "SLSA claim:" in l), None)
+        if claim is None:
+            self.add("C01", "docs/SLSA.md", 0, "docs/SLSA.md has no `SLSA claim:` line")
+        elif claim not in readme:
+            self.add("C01", "README.md", 1, "README does not repeat the exact SLSA claim line from docs/SLSA.md")
+        if image and f"ghcr.io/d10scot/{image}" not in readme:
+            self.add("C01", "README.md", 1, f"README does not mention the image reference ghcr.io/d10scot/{image}")
+
+    # ---- C02
+    def c02(self) -> None:
+        df = self.dockerfile
+        if df is None:
+            return
+        if not (df.syntax and hlib.SYNTAX_RE.fullmatch(df.syntax)):
+            self.add("C02", "Dockerfile", df.syntax_line or 1, f"# syntax= frontend not digest-pinned: {df.syntax or '(missing)'}")
+        for ln, why in df.unsupported:
+            self.add("C02", "Dockerfile", ln, f"unsupported Dockerfile construct (parser differential risk): {why}")
+        for _, s in hlib.from_image_stages(df):
+            if s.image == "scratch":
+                continue
+            if not hlib.DIGEST_RE.search(s.image):
+                self.add("C02", "Dockerfile", s.line, f"FROM not digest-pinned: {s.image} (tag only)" if ":" in s.image else f"FROM not digest-pinned: {s.image}")
+        for ln, ref in hlib.copy_from_images(df):
+            if not hlib.DIGEST_RE.search(ref):
+                self.add("C02", "Dockerfile", ln, f"COPY --from not digest-pinned: {ref}")
+        for ln, ref in hlib.mount_from_images(df):
+            if not hlib.DIGEST_RE.search(ref):
+                self.add("C02", "Dockerfile", ln, f"RUN --mount from= not digest-pinned: {ref}")
+        for ln, src, why in hlib.add_remote_unpinned(df):
+            self.add("C02", "Dockerfile", ln, f"ADD {src}: {why}")
+        if df.stages:
+            fin = df.stages[-1]
+            if not fin.image.startswith("dhi.io/"):
+                self.add("C02", "Dockerfile", fin.line, f"final stage is not a dhi.io image: {fin.image}")
+            elif re.search(r":[^@]*-dev(@|$)", fin.image):
+                self.add("C02", "Dockerfile", fin.line, f"final stage uses a -dev variant: {fin.image}")
+
+    # ---- C03 (offline)
+    def c03(self) -> None:
+        wf = self.root / ".github" / "workflows"
+        for p in sorted(wf.glob("*.y*ml")) if wf.is_dir() else []:
+            for i, line in enumerate(p.read_text().splitlines(), 1):
+                m = re.match(r"^\s*(?:-\s*)?uses:\s*(\S+)", line)
+                if not m:
+                    continue
+                ref = m.group(1)
+                if ref.startswith("./"):
+                    continue
+                if ref.startswith("docker://"):
+                    if not hlib.DIGEST_RE.search(ref):
+                        self.add("C03", f".github/workflows/{p.name}", i, f"docker:// ref not digest-pinned: {ref}")
+                    continue
+                if not SHA_COMMENT_RE.match(line):
+                    self.add("C03", f".github/workflows/{p.name}", i, f"uses not pinned to a 40-hex SHA with a `# vX.Y.Z` comment: {ref}")
+
+    def c03_online(self, token: str) -> None:
+        wf = self.root / ".github" / "workflows"
+        for p in sorted(wf.glob("*.y*ml")) if wf.is_dir() else []:
+            for i, line in enumerate(p.read_text().splitlines(), 1):
+                m = re.search(r"uses:\s*D10Scot/hardened-images/\.github/workflows/\S+@([0-9a-f]{40})", line)
+                if not m or set(m.group(1)) == {"0"}:
+                    continue
+                st = api(f"repos/{hlib.CENTRAL}/compare/main...{m.group(1)}", token)
+                if st.get("__error"):
+                    self.add("C03", f".github/workflows/{p.name}", i, f"central SHA {m.group(1)[:12]} not found in {hlib.CENTRAL} ({st['__error']})")
+                elif st.get("status") not in ("behind", "identical"):
+                    self.add("C03", f".github/workflows/{p.name}", i, f"central SHA {m.group(1)[:12]} is not reachable from {hlib.CENTRAL} main (compare status {st.get('status')!r})")
+
+    # ---- C04
+    def c04(self) -> None:
+        t = self.read("renovate.json")
+        if t is None:
+            return
+        try:
+            r = json.loads(t)
+        except json.JSONDecodeError as e:
+            self.add("C04", "renovate.json", 1, f"invalid JSON: {e}")
+            return
+        ext = r.get("extends") or []
+        if len(ext) != 1 or not PRESET_RE.match(str(ext[0])):
+            self.add("C04", "renovate.json", 1, f"extends must be exactly the central preset pinned to a release tag (github>D10Scot/hardened-images//renovate/image#vX.Y.Z), got {ext}")
+        for k in ("minimumReleaseAgeBehaviour", "internalChecksFilter", "ignorePresets", "platformAutomerge", "automergeType"):
+            if k in r:
+                self.add("C04", "renovate.json", 1, f"`{k}` override loosens the shared preset")
+
+        def walk(o, where):
+            if isinstance(o, dict):
+                if o.get("automerge") is True:
+                    self.add("C04", "renovate.json", 1, f"automerge: true outside the preset's rules ({where})")
+                if "minimumReleaseAge" in o and not _age_ok(str(o["minimumReleaseAge"])):
+                    self.add("C04", "renovate.json", 1, f"minimumReleaseAge {o['minimumReleaseAge']!r} is below 7 days ({where})")
+                if o.get("enabled") is False and "packageRules" not in where:
+                    pass
+                for k, v in o.items():
+                    walk(v, f"{where}.{k}")
+            elif isinstance(o, list):
+                for n, v in enumerate(o):
+                    walk(v, f"{where}[{n}]")
+        walk({k: v for k, v in r.items() if k != "extends"}, "renovate.json")
+
+    # ---- C05
+    def c05(self) -> None:
+        image, sha, tag = self.build_info()
+        for name in ("build", "lint", "rescan"):
+            rel = f".github/workflows/{name}.yml"
+            actual = self.read(rel)
+            if actual is None:
+                continue
+            if re.search(r"secrets:\s*inherit", actual):
+                self.add("C05", rel, 0, "`secrets: inherit` is forbidden; pass DHI_USERNAME and DHI_TOKEN by name")
+            if re.search(r"^\s+paths(-ignore)?:", actual, re.M) and name in ("build", "lint"):
+                self.add("C05", rel, 0, f"`paths`/`paths-ignore` on a required workflow ({name}.yml) leaves the required check pending forever")
+            if name == "build":
+                shas = re.findall(r"@([0-9a-f]{40})\s+#", actual)
+                if len(set(shas)) > 1:
+                    self.add("C05", rel, 0, "the `pr` and `main` jobs pin different central SHAs")
+        if not (image and sha and tag) or not TEMPLATES.is_dir():
+            return
+        for name in ("build", "lint", "rescan"):
+            rel = f".github/workflows/{name}.yml"
+            actual = self.read(rel)
+            if actual is None:
+                continue
+            want = (TEMPLATES / rel).read_text()
+            for k, v in (("image", image), ("sha", sha), ("tag", tag)):
+                want = want.replace("{{" + k + "}}", v)
+            if actual.strip() != want.strip():
+                d = [l for l in difflib.unified_diff(want.strip().splitlines(), actual.strip().splitlines(), "template", rel, n=0, lineterm="") if not l.startswith(("---", "+++", "@@"))]
+                self.add("C05", rel, 0, f"caller differs from the canonical template: {d[0] if d else ''} ({len(d)} differing lines)")
+
+    # ---- C06
+    def c06(self) -> None:
+        df = self.dockerfile
+        if df is None or not df.stages:
+            return
+        fin = df.stages[-1]
+        user = None
+        for ins in fin.instrs:
+            if ins.op == "RUN":
+                self.add("C06", "Dockerfile", ins.line, f"RUN in the final stage: {ins.args[:60]}")
+            elif ins.op not in ALLOWED_FINAL_OPS:
+                self.add("C06", "Dockerfile", ins.line, f"{ins.op} is not allowed in the final stage")
+            if ins.op == "USER":
+                user = (ins.line, ins.args.strip())
+            if ins.op == "EXPOSE":
+                for tok in ins.args.split():
+                    m = re.match(r"(\d+)", tok)
+                    if m and int(m.group(1)) < 1024:
+                        self.add("C06", "Dockerfile", ins.line, f"EXPOSE port {m.group(1)} is below 1024")
+        if not self.hardening.get("notices_none_reason") and not any(
+            i.op == "COPY" and any(t.startswith("/usr/share/doc/") for t in i.args.split()[-1:]) for i in fin.instrs
+        ):
+            self.add("C06", "Dockerfile", fin.line, "final stage ships no licence notices (no COPY into /usr/share/doc/); copy the notices of everything linked in, or give hardening.yaml `notices_none_reason`")
+        if user is None:
+            self.add("C06", "Dockerfile", fin.line, "final stage has no USER instruction")
+        else:
+            ln, u = user
+            if not re.fullmatch(r"\d+:\d+", u):
+                self.add("C06", "Dockerfile", ln, f"USER must be numeric UID:GID, got {u!r}")
+            elif int(u.split(":")[0]) == 0:
+                self.add("C06", "Dockerfile", ln, "USER is root (UID 0)")
+            elif self.hardening.get("user") and u != str(self.hardening["user"]):
+                self.add("C06", "Dockerfile", ln, f"USER {u} != hardening.yaml user {self.hardening['user']}")
+
+    # ---- C07
+    def c07(self) -> None:
+        raw = self.read("hardening.yaml")
+        if raw is None:
+            return
+        h = self.hardening
+        f = "hardening.yaml"
+        if not h:
+            self.add("C07", f, 1, "hardening.yaml is empty or invalid YAML")
+            return
+        if h.get("mode") not in ("S", "R", "W"):
+            self.add("C07", f, 1, f"mode must be S, R or W, got {h.get('mode')!r}")
+        if not re.fullmatch(r"\d+:\d+", str(h.get("user", ""))):
+            self.add("C07", f, 1, "user must be numeric UID:GID")
+        elif int(str(h["user"]).split(":")[0]) == 0:
+            self.add("C07", f, 1, f"user {h['user']} is root (UID 0)")
+        if not isinstance(h.get("read_only"), bool):
+            self.add("C07", f, 1, "read_only must be a boolean")
+        elif h["read_only"] is False and not h.get("read_only_reason"):
+            self.add("C07", f, 1, "read_only: false requires read_only_reason")
+        for w in h.get("writable") or []:
+            if w.get("type") not in ("tmpfs", "volume") or not w.get("path"):
+                self.add("C07", f, 1, f"writable entry needs path and type tmpfs|volume: {w}")
+            elif w["type"] == "volume" and not w.get("reason"):
+                self.add("C07", f, 1, f"writable volume {w['path']} requires a reason")
+        for c in h.get("cap_add") or []:
+            if not (isinstance(c, dict) and c.get("cap") and c.get("reason")):
+                self.add("C07", f, 1, f"cap_add entry needs cap and reason: {c}")
+        ports = h.get("ports")
+        if not isinstance(ports, list) or any(not isinstance(p, int) or p < 1024 for p in ports):
+            self.add("C07", f, 1, "ports must be a list of integers >= 1024")
+        sm = h.get("smoke") or {}
+        ready = sm.get("ready") or {}
+        if sum(k in ready for k in ("http", "tcp", "log")) != 1:
+            self.add("C07", f, 1, "smoke.ready must have exactly one of http, tcp, log")
+        if not isinstance(sm.get("timeout_seconds"), int):
+            self.add("C07", f, 1, "smoke.timeout_seconds must be an integer")
+        for e in (h.get("egress") or {}).get("build") or []:
+            if not (isinstance(e, dict) and e.get("host") and e.get("reason")):
+                self.add("C07", f, 1, f"egress.build entry needs host and reason: {e}")
+        for b in h.get("build_bases") or []:
+            if not (isinstance(b, dict) and b.get("image") and b.get("verify") in ("cosign-keyless", "gh-attestation", "none")):
+                self.add("C07", f, 1, f"build_bases entry needs image and verify cosign-keyless|gh-attestation|none: {b}")
+            elif b["verify"] == "none" and not b.get("reason"):
+                self.add("C07", f, 1, f"build_bases {b['image']}: verify none requires a reason")
+        for e in h.get("exceptions") or []:
+            if not (isinstance(e, dict) and e.get("rule") and e.get("reason") and e.get("expires")):
+                self.add("C07", f, 1, f"exception needs rule, reason and expires: {e}")
+                continue
+            d = ignorefiles._date(e["expires"])
+            if d is None or d < self.today:
+                self.add("C07", f, 1, f"exception {e['rule']} expired on {e['expires']}")
+
+    # ---- C08
+    def c08(self) -> None:
+        df = self.dockerfile
+        raw = (self.read("Dockerfile") or "").splitlines()
+        if df is None:
+            return
+        for ins in df.instrs:
+            if ins.op == "ARG" and re.match(r"[A-Z0-9_]+_VERSION=", ins.args):
+                prev = next((raw[j].strip() for j in range(ins.line - 2, -1, -1) if raw[j].strip()), "")
+                if not prev.startswith("# renovate:"):
+                    self.add("C08", "Dockerfile", ins.line, f"ARG {ins.args.split('=')[0]} has no `# renovate:` annotation on the line above")
+        if self.hardening.get("mode") == "S":
+            commit = hlib.arg_default(df, "APP_COMMIT")
+            if commit is None or not re.fullmatch(r"[0-9a-f]{40}", commit):
+                self.add("C08", "Dockerfile", 1, "Mode S requires ARG APP_COMMIT=<40 hex>")
+            if hlib.arg_default(df, "APP_VERSION") is None:
+                self.add("C08", "Dockerfile", 1, "Mode S requires ARG APP_VERSION=<default>")
+        for ins in df.instrs:
+            if ins.op == "RUN" and re.search(r"(curl|wget|git clone)[^\n]*v?\d+\.\d+\.\d+", ins.args):
+                self.add("C08", "Dockerfile", ins.line, "version-like literal in a RUN download/clone; use an annotated ARG")
+
+    # ---- C09
+    def c09(self) -> None:
+        t, g = self.root / ".trivyignore.yaml", self.root / ".grype.yaml"
+        for f, rule, _, msg in ignorefiles.check(t, g, self.today):
+            self.add("C09", f, 0, f"{rule}: {msg}")
+        if t.is_file():
+            try:
+                ents = (yaml.safe_load(t.read_text()) or {}).get("vulnerabilities") or []
+                r = subprocess.run(["git", "-C", str(self.root), "log", "-1", "--format=%cs", "--", ".trivyignore.yaml"], capture_output=True, text=True)
+                changed = dt.date.fromisoformat(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else self.today
+                for e in ents:
+                    exp = ignorefiles._date(e.get("expired_at"))
+                    if exp and (exp - changed).days > 90:
+                        self.add("C09", ".trivyignore.yaml", 0, f"{e.get('id')}: expires {exp}, more than 90 days after the last change ({changed})")
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- C10
+    def c10(self) -> None:
+        image = self.build_info()[0]
+        v, s = self.read("docs/VERIFY.md"), self.read("docs/SLSA.md")
+        if v is not None and image:
+            slug = self.slug or f"D10Scot/{image}-hardened"
+            if hlib.verify_block(image, slug) not in v:
+                self.add("C10", "docs/VERIFY.md", 1, f"generated identity block for {slug} not present byte for byte (run scripts/render-verify.sh {image})")
+        if s is not None:
+            if "Designed for L3, not observed:" in s:
+                pass
+            elif re.search(r"SLSA Build L3 \(observed\)", s) and re.search(r"sha256:[0-9a-f]{64}", s) and re.search(r"\d{4}-\d{2}-\d{2}", s):
+                pass
+            else:
+                self.add("C10", "docs/SLSA.md", 1, "claim must be `Designed for L3, not observed: <reason>` or `SLSA Build L3 (observed)` with a digest and date")
+
+    # ---- C11
+    def c11(self) -> None:
+        t = self.read("docs/known-defects.md")
+        if t is None:
+            return
+        for sec in ("Upstream defects carried", "Deviations from STANDARD.md"):
+            m = re.search(rf"^##\s+{re.escape(sec)}\s*\n+(.*?)(?=^##\s|\Z)", t, re.M | re.S)
+            if not m or DEFECT_HEADER not in m.group(1):
+                self.add("C11", "docs/known-defects.md", 1, f"section `{sec}` with the required table header is missing")
+        m = re.search(r"^##\s+Deviations from STANDARD.md\s*\n+(.*?)(?=^##\s|\Z)", t, re.M | re.S)
+        rows = set()
+        for line in (m.group(1) if m else "").splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if line.startswith("|") and cells and cells[0] not in ("ID", "") and not set(cells[0]) <= {"-", " "}:
+                rows.add(cells[0])
+        exc = {str(e.get("rule")) for e in self.hardening.get("exceptions") or [] if isinstance(e, dict)}
+        if rows != exc:
+            self.add("C11", "docs/known-defects.md", 1, f"Deviations rows {sorted(rows)} do not match hardening.yaml exceptions {sorted(exc)}")
+
+    # ---- C12 (online)
+    def c12(self, token: str, required: set[str] | None = None) -> None:
+        slug = self.slug
+        if not slug:
+            self.add("C12", "-", 0, "no repo slug for the online ruleset check (pass --slug)")
+            return
+        required = required or {"pr / result", "lint / result"}
+        repo = api(f"repos/{slug}", token)
+        if repo.get("__error"):
+            self.add("C12", "-", 0, f"cannot read repo {slug}: {repo['__error']}")
+            return
+        if not repo.get("allow_auto_merge"):
+            self.add("C12", "-", 0, "repository auto-merge is off")
+        if repo.get("allow_merge_commit") or repo.get("allow_rebase_merge"):
+            self.add("C12", "-", 0, "merge commits or rebase merges are allowed; squash only is required")
+        wp = api(f"repos/{slug}/actions/permissions/workflow", token)
+        if wp.get("default_workflow_permissions") != "read":
+            self.add("C12", "-", 0, f"default workflow permissions are {wp.get('default_workflow_permissions')!r}, not read")
+        rs = api(f"repos/{slug}/rulesets", token)
+        if isinstance(rs, dict) and rs.get("__error"):
+            self.add("C12", "-", 0, f"cannot list rulesets: {rs['__error']}")
+            return
+        full = [api(f"repos/{slug}/rulesets/{r['id']}", token) for r in rs if r.get("target") == "branch"]
+        full = [r for r in full if r.get("enforcement") == "active"]
+        if not full:
+            self.add("C12", "-", 0, "no active branch ruleset")
+            return
+        got, rules_seen, strict, bypass = {}, set(), False, False
+        for r in full:
+            bypass = bypass or bool(r.get("bypass_actors"))
+            for rule in r.get("rules", []):
+                rules_seen.add(rule["type"])
+                if rule["type"] == "required_status_checks":
+                    p = rule["parameters"]
+                    strict = strict or p.get("strict_required_status_checks_policy", False)
+                    for c in p.get("required_status_checks", []):
+                        got[c["context"]] = c.get("integration_id")
+        if bypass:
+            self.add("C12", "-", 0, "ruleset has bypass actors")
+        for need in sorted(required):
+            if need not in got:
+                self.add("C12", "-", 0, f"required status check {need!r} missing from the ruleset")
+            elif got[need] != INTEGRATION_ACTIONS:
+                self.add("C12", "-", 0, f"required check {need!r} is not bound to the GitHub Actions app (integration_id {got[need]})")
+        if not strict:
+            self.add("C12", "-", 0, "strict_required_status_checks_policy is off")
+        for rt in ("pull_request", "non_fast_forward", "deletion", "required_linear_history"):
+            if rt not in rules_seen:
+                self.add("C12", "-", 0, f"ruleset lacks the {rt} rule")
+
+    def run_offline(self) -> None:
+        for fn in (self.c01, self.c02, self.c03, self.c04, self.c05, self.c06, self.c07, self.c08, self.c09, self.c10, self.c11):
+            fn()
+
+
+def _age_ok(v: str) -> bool:
+    m = re.fullmatch(r"\s*(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*", v)
+    if not m:
+        return False
+    days = int(m.group(1)) * {"second": 1 / 86400, "minute": 1 / 1440, "hour": 1 / 24, "day": 1, "week": 7, "month": 30, "year": 365}[m.group(2)]
+    return days >= 7
+
+
+def api(path: str, token: str) -> dict | list:
+    req = urllib.request.Request(f"https://api.github.com/{path}", headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        return {"__error": f"HTTP {e.code}"}
+
+
+def git_slug(root: Path) -> str | None:
+    r = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True, text=True)
+    m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", r.stdout.strip()) if r.returncode == 0 else None
+    return m.group(1) if m else None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--online", action="store_true", help="C03 reachability of central SHAs (needs GITHUB_TOKEN)")
+    ap.add_argument("--rulesets", action="store_true", help="C12 ruleset/settings (needs a token that can read repo admin settings)")
+    ap.add_argument("--slug")
+    ap.add_argument("--required-checks", help="comma list overriding the C12 required checks (the central repo uses 'ci / result')")
+    ap.add_argument("--format", choices=["text", "json"], default="text")
+    ap.add_argument("--today")
+    a = ap.parse_args()
+    root = Path(a.repo).resolve()
+    today = dt.date.fromisoformat(a.today) if a.today else dt.datetime.now(dt.timezone.utc).date()
+    c = Checker(root, a.slug or git_slug(root), today)
+    c.run_offline()
+    if a.online or a.rulesets:
+        tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if not tok:
+            c.add("C03" if a.online else "C12", "-", 0, "online checks need GITHUB_TOKEN or GH_TOKEN")
+        else:
+            if a.online:
+                c.c03_online(tok)
+            if a.rulesets:
+                c.c12(tok, set(a.required_checks.split(",")) if a.required_checks else None)
+    if a.format == "json":
+        print(json.dumps(c.findings, indent=2))
+    else:
+        for f in c.findings:
+            print(f"{f['id']} {f['file']}:{f['line']} {f['message']}")
+            if os.environ.get("GITHUB_ACTIONS"):
+                print(f"::error file={f['file']}::{f['id']} {f['message']}")
+        print(f"checker: {len(c.findings)} finding(s)")
+    return 1 if c.findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

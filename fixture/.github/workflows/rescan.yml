@@ -1,0 +1,14 @@
+name: rescan
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  rescan:
+    permissions:
+      contents: read
+      packages: read
+      issues: write
+    uses: D10Scot/hardened-images/.github/workflows/rescan-image.yml@0000000000000000000000000000000000000000  # v0.0.0
+    with: { image: hardened-fixture }

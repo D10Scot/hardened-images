@@ -1,6 +1,6 @@
 # Hardened images standard
 
-Status: draft v0.1, 2026-11-29. This document is the specification that every
+Status: draft v0.2, 2026-11-29 (v0.2 records what the first central CI runs sampled; see section 16). This document is the specification that every
 `D10Scot/<app>-hardened` repository and the central `D10Scot/hardened-images` repository
 must meet. The conformance checker (section 13) enforces it mechanically wherever it can.
 Where this file and an image repo disagree, this file wins until it is amended by a PR
@@ -166,10 +166,11 @@ Each reusable job then narrows them. Job order:
 | --- | --- | --- | --- | --- |
 | `resolve` | ubuntu-24.04 | `contents: read` | Parses the Dockerfile `FROM` lines, `ARG APP_VERSION` and `hardening.yaml` (including `egress.build`). Emits the base digest list, the tags and the build egress allowlist. | Hold secrets. |
 | `verify-bases` | ubuntu-24.04 | `contents: read` | Runs the DHI attestation gate (section 6.3) on every `dhi.io` `FROM` digest × platform. Runs the publisher-signature check (6.1) on every declared non-DHI build base, and the Mode R upstream signature check. | Build. |
-| `build` (matrix: platform) | native per arch | `contents: read` | `docker buildx build` to an **OCI archive**. Records the per-platform manifest digest and the archive SHA-256 as job outputs. Uploads the archive with `actions/upload-artifact` (retention 7 days). Uses DHI creds for base pulls only. | Push, or hold `id-token` or `packages: write`. |
+| `build` (matrix: platform) | native per arch | `contents: read` | `docker buildx build` to an **OCI archive**. Records the per-platform manifest digest and the archive SHA-256 as job outputs (NOT YET: they travel in the artifact's `meta.json`; known defect KD-015). Uploads the archive with `actions/upload-artifact` (retention 7 days). Uses DHI creds for base pulls only. | Push, or hold `id-token` or `packages: write`. |
 | `scan` (matrix: platform) | ubuntu-24.04 | `contents: read`, `security-events: write` | Trivy + Grype on the archive (section 7), SARIF upload, the expiry check on the ignore files, and the setuid/setgid scan of the image filesystem. | Push or sign. |
 | `smoke` (matrix: platform) | native per arch | `contents: read` | Loads the archive and runs it under the hardening contract (section 9.3), then runs `tests/smoke.sh` if present. | Hold secrets. |
-| `publish` (in `publish-image.yml` only) | ubuntu-24.04 | `contents: read`, `packages: write`, `id-token: write`, `attestations: write`, `artifact-metadata: write` | Only when the publish condition in 4.1 holds. Downloads the archives and checks each SHA-256 against the `build` outputs. After the push it asserts that each pushed platform manifest digest equals the `build` job's digest output. Pushes the **exact scanned archives** by digest with a pinned `regctl` or `crane`, so no rebuild happens. Creates the index, applies tags, signs, generates the SBOMs and attests (section 8). | Run `docker build`, run any caller-supplied file, or check out caller code beyond `hardening.yaml`. |
+| `publish` (in `publish-image.yml` only) | ubuntu-24.04 | `contents: read`, `packages: write` | Only when the publish condition in 4.1 holds. Downloads the archives and checks each SHA-256 against the `scan` outputs. Pushes the **exact scanned archives** with a pinned `regctl` container, asserts each pushed platform manifest digest equals the scanned digest, creates the index and applies tags. | Run `docker build`, run any caller-supplied file, check out caller code, or hold `id-token`. |
+| `attest` (matrix: index and each platform; `publish-image.yml` only) | ubuntu-24.04 | `contents: read`, `packages: write`, `id-token: write`, `attestations: write`, `artifact-metadata: write` | Cosign signs each digest, attests provenance, and for each platform generates SPDX and CycloneDX SBOMs with syft from the published archive and attests them (section 8). Holds the signing scope but does not push images or run caller code. | Check out caller code. |
 | `result` | ubuntu-24.04 | none | `if: always()`. In `build-image.yml` it fails unless every job is `success`. In `publish-image.yml` it fails unless the nested build passed and `publish` is `success`, where `publish` may be `skipped` only when the publish condition is false. The PR-side `result` is the required status check. | — |
 
 Workflow-level `permissions: {}`. Every job starts with
@@ -184,7 +185,7 @@ Workflow-level `permissions: {}`. Every job starts with
   host.
 - `smoke` uses `egress-policy: audit`, because the app may phone home.
 
-Each block list is sampled in audit mode first (PLAN task C6). Each `actions/checkout` sets
+Each block list is sampled in audit mode first (PLAN task C6). Until then every job runs in `audit` (KD-005). Each `actions/checkout` sets
 `persist-credentials: false`.
 
 The design rule: **the bytes that were scanned and smoke-tested are the bytes that are
@@ -229,9 +230,9 @@ standard.
 It runs hadolint (with the central `.hadolint.yaml`), actionlint, zizmor (online audits
 on, with a plain output format so findings fail the job), gitleaks over full history,
 and the conformance checker (section 13). Each tool runs as a digest-pinned container
-or a pinned action. It has a `result` aggregate job.
+(never a tool fetched or built at run time from a mutable tag, so `zizmor-action` and `rhysd/actionlint` are not used). It has a `result` aggregate job.
 
-`rescan-image.yml` takes the input `image` and the same DHI secrets. Its jobs are:
+`rescan-image.yml` takes the input `image` and no secrets (it pulls only our own published image with `GITHUB_TOKEN`). Its jobs are:
 
 - `scan`, with `contents: read` and `packages: read`. It resolves the current digest of
   every published rolling tag and first verifies our own signature on it (as a
@@ -295,7 +296,7 @@ showed DHI signs with a **key**, not keylessly. Its attestations are OCI 1.1 ref
 on the image does **not** find them. For each `FROM` index digest and each built
 platform, the gate does the following:
 
-1. It resolves the platform manifest digest `P` from the pinned index digest.
+1. It fetches the pinned index and requires `sha256(bytes) == index digest` (the registry is not trusted to honour a digest), then resolves the platform manifest digest `P` from it. Each attestation manifest `A` is hash-checked against its digest in the same way, and each statement blob against its layer digest.
 2. It fetches `GET https://dhi.io/v2/<repo>/referrers/<P>` (bearer token from
    `https://dhi.io/token`, `service=registry.docker.io`, scope pull).
 3. It selects the referrers with `artifactType == application/vnd.in-toto+json` and
@@ -477,6 +478,16 @@ available only to the `publish` job, which runs no caller-controlled code.
   this. The `scan` job fails if `/bin/sh`, `apk`, `apt`, `dpkg` or `rpm` exist in the
   final filesystem, unless `hardening.yaml` lists the path with a reason.
 - `EXPOSE` uses ports ≥ 1024.
+- **Dependency notices.** An image that redistributes compiled-in or bundled third-party
+  code (statically linked Go modules, vendored Node packages, the Go toolchain's runtime)
+  carries each component's licence and NOTICE file under `/usr/share/doc/<app>/`
+  (BSD, MIT and Apache-2.0 require the notice in binary redistributions; an SBOM names
+  the licence but does not reproduce it). The build stage collects them (for Go,
+  `go list -deps` and each module's `LICENSE*`/`COPYING*`/`NOTICE*`) and the final stage
+  copies them in. C06 requires a `COPY` into `/usr/share/doc/` in the final stage; an
+  image that ships none gives `notices_none_reason` in `hardening.yaml`. C06 checks that
+  notices are shipped, not that they are complete; the fixture's smoke and review confirm
+  completeness for its own dependencies.
 - A `HEALTHCHECK` **SHOULD** exist and must use the app binary itself (there is no
   shell, so no `curl` or `wget`).
 - OCI labels: `org.opencontainers.image.{source,revision,version,licenses,title}`.
@@ -674,7 +685,7 @@ default.
 | `renovate.json` | Exactly section 10.1. Extra `packageRules` may only **tighten** the policy (C04). |
 | `.github/workflows/build.yml` | Canonical template (12.2). |
 | `.github/workflows/lint.yml` | Canonical: `on: pull_request` + `push: main`, `permissions: {}`, a single job calling `lint-image.yml@<sha>` with `permissions: contents: read`. |
-| `.github/workflows/rescan.yml` | Canonical: `schedule` + `workflow_dispatch`, `permissions: {}`. The job grants `contents: read`, `packages: read`, `issues: write` and passes DHI secrets by name. |
+| `.github/workflows/rescan.yml` | Canonical: `schedule` + `workflow_dispatch`, `permissions: {}`. The job grants `contents: read`, `packages: read`, `issues: write` and passes no secrets. |
 | `.trivyignore.yaml`, `.grype.yaml` | Section 7.1. Always present. |
 | `docs/SLSA.md` | Section 8.4. |
 | `docs/VERIFY.md` | The section 8.3 commands with `<app>` substituted, the expected signer identity stated in words, and the DHI base verification command for consumers who want to go one level down. |
@@ -767,7 +778,7 @@ pending forever, and the PR hangs (the Dispatcharr lesson).
 
 **Location:** `D10Scot/hardened-images/checker/`. It is Python 3, standard library
 plus PyYAML installed from a hash-locked `checker/requirements.txt`, and runs in a
-digest-pinned DHI Python image. `lint-image.yml` runs it against the image repo. The
+digest-pinned DHI Python image. `lint-image.yml` runs it against the image repo, on the runner's Python with hash-locked PyYAML (deviation KD-002: dhi.io refuses anonymous pulls and lint takes no secrets). The
 central `ci.yml` runs it against fixtures.
 
 **Interface:** `python -I checker/check.py --repo <path> [--online] [--format text|json]`.
@@ -780,11 +791,11 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | ID | Check | Offline/online |
 | --- | --- | --- |
 | C01 | Every required file in 12.1 exists, and the README contains the mode, the SLSA claim line and the image reference. | off |
-| C02 | Every `FROM` and `COPY --from=<image>` has `@sha256:<64hex>`. The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. | off |
+| C02 | Every `FROM`, `COPY --from=<image>` and `RUN --mount=...from=<image>` has `@sha256:<64hex>`, and every remote `ADD` has `--checksum=sha256:<64hex>` (git URLs: `#<40hex>`). The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. The Dockerfile uses no construct this checker cannot read as BuildKit does: a `# escape=` directive or a `RUN`/`COPY`/`ADD` heredoc fails closed. `--mount` specs are CSV-parsed with lowercased keys, as BuildKit does. | off |
 | C03 | Every `uses:` is a 40-hex SHA with a `# vX.Y.Z` comment. Central reusable-workflow SHAs are reachable from `D10Scot/hardened-images` `main` (compare API: `status` is `behind` or `identical`). | off / **on** |
 | C04 | `renovate.json` extends the preset at a tag and does not loosen it: no `automerge: true` outside the preset's rules, no `minimumReleaseAge` below 7 days, no `minimumReleaseAgeBehaviour` override. | off |
 | C05 | The callers match the canonical templates (12.2): `permissions: {}` at top level, exact per-job permission sets, no `secrets: inherit`, no `paths`/`paths-ignore` on required workflows, `pr` and `main` guarded exactly as in the template, `pr` calling `build-image.yml` and `main` calling `publish-image.yml` at the **same** SHA. | off |
-| C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` and not 0, and its `EXPOSE` ports are ≥ 1024. | off |
+| C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` whose UID is not 0 (compared as an integer, so `000:0` is root), its `EXPOSE` ports are ≥ 1024, and it copies licence notices into `/usr/share/doc/` (or `hardening.yaml` gives `notices_none_reason`). | off |
 | C07 | `hardening.yaml` matches the schema. Every `cap_add` and exception has a `reason`. `read_only: false` has a reason. Every `egress.build` host and every `build_bases` entry with `verify: none` has a reason. Exceptions have an unexpired `expires`. | off |
 | C08 | Every `ARG *_VERSION` has a `# renovate:` annotation on the line above. In Mode S, `APP_COMMIT` is present and 40 hex. There are no version-like literals in `RUN` `curl`/`git clone` URLs. | off |
 | C09 | Ignore files: every Trivy entry has `statement` and `expired_at`, is not expired, and expires at most 90 days after its last change (via `git log`). The Grype id set equals the Trivy id set, and every Grype rule has a `reason`. | off |
@@ -829,3 +840,44 @@ The central repo is held to the same standard as the image repos, adapted to it.
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |
 | A-1 | The SAN and check-name shapes in 8.2 and 12.2 are PROVISIONAL, and so is the nested `./` resolution in section 4. | Confirmed in PLAN C1. |
 | A-2 | harden-runner `block` mode works on `ubuntu-24.04-arm` (not stated by upstream). | Use audit mode on arm64 until sampled (PLAN C6). |
+
+---
+
+## 16. Sampled facts recorded by the first central CI runs (2026-11-29)
+
+These replace assumptions above where they conflict.
+
+- **Check names.** A job in a reusable-workflow call reports as `<caller job> / <called job>` (observed `fixture / result`,
+  `fixture / scan`). A plain job reports under its `name:`. The central required check is `ci / result` (job `name:`),
+  GitHub Actions app id 15368. Image repos' `pr / result` and `lint / result` follow the same rule but are not yet observed.
+- **Central checkout inside a reusable workflow.** `job.workflow_repository` and `job.workflow_sha` exist in the job context
+  of reusable-workflow jobs (same-repo call observed). The workflows check out the central scripts from the hard-coded repository
+  `D10Scot/hardened-images` at `job.workflow_sha`, after a step that fails unless both values are as expected (so a caller
+  shipping its own `scripts/` can never be run in the signing job). The cross-repo case is unobserved (KD-007), which is why `publish-image.yml` is generated with the build
+  jobs copied in (section 4 fallback) rather than nesting `./` calls.
+- **DHI attestations.** Statements are bare in-toto v0.1 JSON (no DSSE envelope); `subject[].digest` is `{sha256: <hex>}`.
+  The attestation signatures verify with `keys/dhi.pub` but usually have no Rekor entry (KD-001). `dhi.io/golang:1.25-dev`
+  at sha256:e9446ede... has a VSA with `verificationResult: FAILED`; the gate rejects it.
+- **Archives.** buildx `type=oci` archives keep each base layer's compression (zstd for DHI layers). The build forces gzip
+  (`compression=gzip,force-compression=true`). Trivy `--input` and Grype need an unpacked OCI layout directory, not the tar.
+  `docker load` cannot read the archive on hosted runners, so smoke imports it into a throwaway local registry with regctl
+  (digest preserved, asserted) and pulls it by digest. `regctl image import`, `index create` and `image copy` preserve digests
+  (sampled against a local registry).
+- **Fixture.** `traefik/whoami` v1.12.0 was rejected by the scan gate (fixable HIGH in x/net, x/text, grpc), so the fixture
+  pins v1.11.0.
+- **Deviation from the round-2 recommendation (BuildKit parser replacement), review 3.** Review 2 recommended replacing the
+  hand-written Dockerfile parser with BuildKit's own. We kept the hand parser (`checker/hlib.py`) as a pre-build, fail-closed
+  gate: it records `unsupported` for every construct it cannot read as BuildKit does (continuations ending `\\`, non-keyword
+  lines, ONBUILD, extra or non-`# syntax=` directives, quoted or expanded ADD sources, malformed git refs) and callers refuse the
+  file. It is no longer the publish-path boundary. That boundary is BuildKit's own record: the build runs with
+  `BUILDKIT_SYNTAX=<resolved pinned ref>` and `BUILDX_METADATA_PROVENANCE=max`, and `scan_tools.py buildcheck` then requires every
+  provenance material to be a gated base, the pinned frontend, or a declared checksum/commit-pinned ADD, the archive to be the
+  build's `containerimage.digest`, and the image's `rootfs.diff_ids` to start with the verified final base's. Why not the BuildKit
+  parser: it is a Go library with no stable CLI to call from the checker, and a post-build ground-truth check also covers
+  differentials in BuildKit itself. Cost: code in an unverified image named through a parser differential can run inside the
+  BuildKit sandbox (no secrets, no push scope) before `buildcheck` fails the job (KD-014).
+- **BuildKit materials (sampled on v0.35.1, 2026-11-30).** The metadata file's `buildx.build.provenance.materials` lists
+  `pkg:docker/...` image sources with `digest.sha256` (unpinned images included, with the resolved index digest), http(s) ADD
+  sources with the content sha256, and git ADD sources with `digest.sha1`. A git material's `uri` keeps the fragment exactly as
+  written in the Dockerfile (`...git#<commit>`), it is not stripped. The in-file `# SYNTAX=` directive is ignored when
+  `BUILDKIT_SYNTAX` is set, but a second `# syntax=` directive or a `//` line still fails the build.

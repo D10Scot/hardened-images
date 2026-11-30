@@ -299,47 +299,47 @@ class Resolve(unittest.TestCase):
         out = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
         self.assertEqual(out["syntax"], "docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183")
         self.assertEqual(out["final_base"], "dhi.io/static:20250419@sha256:a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c")
-        self.assertEqual(json.loads(out["remote_adds"]), [{"kind": "http", "url": "https://example.com/t.tgz", "sha256": sha}, {"kind": "git", "url": "https://github.com/traefik/whoami.git", "commit": commit}])
+        self.assertEqual(json.loads(out["remote_adds"]), [{"kind": "http", "url": "https://example.com/t.tgz", "sha256": sha}, {"kind": "git", "url": "https://github.com/traefik/whoami.git", "commit": commit}], "remote_adds output must list every pinned remote ADD (url + sha256/commit) for buildcheck")
         self.assertEqual({b["role"] for b in json.loads(out["bases"])}, {"build", "final"})
 
     def test_mutation_syntax_directive_missing_dies(self):
         r = run_resolve(FIX.split("\n", 1)[1])
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("`# syntax=` must be docker/dockerfile:<tag>@sha256:<64hex>", r.stderr)
 
     def test_mutation_syntax_directive_unpinned_dies(self):
         r = run_resolve(FIX.replace("docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183", "docker/dockerfile:1", 1))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("`# syntax=` must be", r.stderr)
 
     def test_mutation_final_stage_not_dhi_dies(self):
         r = run_resolve(FIX.replace("FROM dhi.io/static:20250419@", f"FROM {ALPINE.split('@')[0]}@", 1).replace("a8b4393a4c9022a9cd165ccb713bb5bb9cd6c847e5e93015c9b37c82cd6ef83c", "a" * 64))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("the final stage must be FROM a tag@sha256 pinned dhi.io image", r.stderr)
 
     def test_r3_double_backslash_then_from_is_unsupported(self):
         r = run_resolve(FIX.replace("WORKDIR /src\n", "WORKDIR /src\nENV X=a\\\\\nFROM busybox:latest\n"))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("two or more backslashes", r.stderr)
 
     def test_r3_tab_after_from_is_read_as_a_stage_and_must_be_pinned(self):
         r = run_resolve(FIX.replace("\nFROM dhi.io/static:", "\nFROM\tbusybox:latest\nRUN true\n\nFROM dhi.io/static:").replace("USER 65532", "COPY --from=1 /etc/alpine-release /x\nUSER 65532", 1))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("base is not tag@sha256 pinned: 'busybox:latest'", r.stderr)
 
     def test_r3_stage_named_like_its_base_image_is_an_unpinned_image(self):
         r = run_resolve(FIX.replace("\nFROM dhi.io/static:", "\nFROM golang AS golang\nCOPY --from=golang /x /y\n\nFROM dhi.io/static:"))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("base is not tag@sha256 pinned: 'golang'", r.stderr)
 
     def test_r3_stage_named_like_its_base_image_without_any_copy_is_an_unpinned_image(self):
         r = run_resolve(FIX.replace("\nFROM dhi.io/static:", "\nFROM golang AS golang\nRUN true\n\nFROM dhi.io/static:"))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("base is not tag@sha256 pinned: 'golang'", r.stderr)
 
     def test_r3_uppercase_syntax_directive_is_unsupported(self):
         r = run_resolve("# SYNTAX=evil/frontend\n" + FIX)
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("parser directive `SYNTAX=` is not modelled", r.stderr)
 
     def test_r3_blank_line_in_continuation_folds_the_next_from_so_final_base_is_what_buildkit_builds(self):
@@ -350,22 +350,22 @@ class Resolve(unittest.TestCase):
         r = run_resolve(head + f"FROM {GO} AS build\nCOPY l /l \\\n\nFROM {ST}\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
-        self.assertTrue(out["final_base"].startswith("dhi.io/golang:1.26-dev@"), out["final_base"])
+        self.assertTrue(out["final_base"].startswith("dhi.io/golang:1.26-dev@"), f"final_base must be the stage BuildKit builds last (the blank line folds the FROM into the COPY), got {out['final_base']}")
 
     def test_r3_slash_slash_syntax_directive_is_unsupported(self):
         r = run_resolve("// syntax=evil\n" + FIX)
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("`//` parser directive", r.stderr)
 
     def test_r3_add_url_built_from_an_arg_or_quoted_is_unsupported(self):
         for add in ("ARG S=https\nADD ${S}://example.com/a.tar /a\n", 'ADD "https://example.com/a.tar" /a\n'):
             r = run_resolve(FIX.replace("WORKDIR /src\n", "WORKDIR /src\n" + add))
-            self.assertEqual(r.returncode, 1, add)
+            self.assertEqual(r.returncode, 1, f"resolve accepted ADD source construct {add!r}, which BuildKit expands before fetching")
             self.assertIn("contains `$`, a quote or a backslash", r.stderr)
 
     def test_r3_add_git_with_two_fragments_is_unpinned(self):
         r = run_resolve(FIX.replace("WORKDIR /src\n", "WORKDIR /src\nADD https://github.com/traefik/whoami.git#main:" + "a" * 40 + "#" + "a" * 40 + " /s\n"))
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 1, f"{self._testMethodName}: resolve accepted a Dockerfile it must refuse (parser differential left open); stdout: {r.stdout[-200:]}")
         self.assertIn("git source is not pinned to a 40-hex commit", r.stderr)
 
 
@@ -387,24 +387,24 @@ class HlibParsing(unittest.TestCase):
 
     def test_r3_continuation_skips_blank_and_comment_lines_like_buildkit(self):
         hlib, df = self.parse(f"FROM {self.PIN}\nCOPY l /l \\\n\n# c\nFROM {self.PIN}\n")
-        self.assertEqual(len(df.stages), 1)
-        self.assertEqual(df.stages[0].instrs[0].args, f"l /l FROM {self.PIN}")
+        self.assertEqual(len(df.stages), 1, "blank and comment lines inside a continuation must be skipped: BuildKit folds the next FROM into the COPY")
+        self.assertEqual(df.stages[0].instrs[0].args, f"l /l FROM {self.PIN}", "the folded instruction must contain the next line")
         self.assertEqual(df.unsupported, [])
 
     def test_r3_comment_inside_continuation_does_not_end_it(self):
         hlib, df = self.parse(f"FROM {self.PIN}\nRUN true \\\n# c\n&& echo ok\n")
-        self.assertEqual([i.op for i in df.instrs], ["FROM", "RUN"])
+        self.assertEqual([i.op for i in df.instrs], ["FROM", "RUN"], "a comment line inside a continuation must not end the instruction (BuildKit continues across it)")
         self.assertEqual(df.unsupported, [])
 
     def test_r3_stage_ref_rules(self):
         hlib, df = self.parse(f"FROM {self.PIN} AS One\nFROM {self.PIN} AS two\nCOPY --from=one /a /b\nCOPY --from=0 /a /b\nCOPY --from=1 /a /b\nCOPY --from=two /a /b\nCOPY --from=2 /a /b\n")
-        self.assertEqual(hlib.stage_ref(df, "one", 1), 0)
-        self.assertEqual(hlib.stage_ref(df, "ONE", 1), 0)
-        self.assertIsNone(hlib.stage_ref(df, "one", 0))
-        self.assertIsNone(hlib.stage_ref(df, "1", 1))
-        self.assertEqual(hlib.stage_ref(df, "0", 1), 0)
-        self.assertIsNone(hlib.stage_ref(df, "0", 1, index_ok=False))
-        self.assertEqual([r for _, r in hlib.copy_from_images(df)], ["1", "two", "2"])
+        self.assertEqual(hlib.stage_ref(df, "one", 1), 0, "stage names compare lowercased: `one` must find `AS One` (BuildKit lowercases stage names)")
+        self.assertEqual(hlib.stage_ref(df, "ONE", 1), 0, "stage names must compare lowercased (BuildKit lowercases them)")
+        self.assertIsNone(hlib.stage_ref(df, "one", 0), "a stage cannot reference itself by name: strictly earlier stages only")
+        self.assertIsNone(hlib.stage_ref(df, "1", 1), "a numeric --from must be an index strictly below the current stage")
+        self.assertEqual(hlib.stage_ref(df, "0", 1), 0, "a numeric --from below the current stage is a stage index")
+        self.assertIsNone(hlib.stage_ref(df, "0", 1, index_ok=False), "a FROM base is never a numeric stage index")
+        self.assertEqual([r for _, r in hlib.copy_from_images(df)], ["1", "two", "2"], "COPY --from naming itself, a later stage or an out-of-range index is an image ref and must be pinned")
 
     def test_r3_unknown_keyword_and_ws_split(self):
         hlib, df = self.parse("FROM\tx\nFROM\x0by\n")
@@ -414,8 +414,8 @@ class HlibParsing(unittest.TestCase):
 
     def test_r3_text_is_split_on_newline_only(self):
         hlib, df = self.parse("FROM a\nLABEL x=1\x0cFROM evil\n")
-        self.assertEqual(len(df.stages), 1)
-        self.assertTrue(df.unsupported)
+        self.assertEqual(len(df.stages), 1, "lines must be split on \\n only (str.splitlines would see a second FROM that BuildKit does not)")
+        self.assertTrue(df.unsupported, "the control character itself must be recorded as unsupported")
 
     def test_r3_syntax_directive_value_and_leading_block_only(self):
         hlib, df = self.parse("# syntax=docker/dockerfile:1@sha256:" + "0" * 64 + "\nFROM a\n# syntax=late\n")
@@ -430,7 +430,7 @@ class HlibParsing(unittest.TestCase):
         _, srcs, _ = hlib.parse_add(df.instrs[2])
         self.assertEqual(srcs, ["./a b.tar"])
         for bad in ("ADD foo:bar /x", "ADD a\\ b /x", "ADD onlyone"):
-            self.assertTrue(self.parse("FROM a\n" + bad + "\n")[1].unsupported, bad)
+            self.assertTrue(self.parse("FROM a\n" + bad + "\n")[1].unsupported, f"{bad!r} must be unsupported (colon source, backslash, or a source-less ADD)")
 
     def test_r3_remote_adds_declared(self):
         c = "d" * 40
@@ -452,12 +452,14 @@ class BuildWiring(unittest.TestCase):
             names = [s.get("name", s.get("uses", "")) for s in steps]
             bx = next(s for s in steps if str(s.get("uses", "")).startswith("docker/setup-buildx-action@"))
             self.assertEqual(bx["with"]["driver-opts"], "image=${{ env.BUILDKIT_IMAGE }}", fn)
-            b = next(s for s in steps if str(s.get("name", "")).startswith("Build to an OCI archive"))
+            b = next((s for s in steps if str(s.get("name", "")).startswith("Build to an OCI archive")), None)
+            self.assertIsNotNone(b, f"{fn}: build step missing")
             self.assertEqual(b["env"]["BUILDX_METADATA_PROVENANCE"], "max", fn)
             self.assertIn('--build-arg "BUILDKIT_SYNTAX=$SYNTAX"', b["run"], fn)
             self.assertIn("--metadata-file out/build-meta.json", b["run"], fn)
             self.assertIn("--provenance=false", b["run"], fn)
-            c = next(s for s in steps if str(s.get("name", "")).startswith("Post-build gate"))
+            c = next((s for s in steps if str(s.get("name", "")).startswith("Post-build gate")), None)
+            self.assertIsNotNone(c, f"{fn}: the post-build buildcheck step is missing from the build job")
             self.assertLess(steps.index(b), steps.index(c), fn)
             self.assertLess(steps.index(c), next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/upload-artifact@")), f"{fn}: buildcheck must run before upload")
             for step in (b, c):
@@ -491,7 +493,7 @@ class BuildWiring(unittest.TestCase):
     def test_resolve_job_exports_what_buildcheck_needs(self):
         outs = yaml.safe_load((WF / "build-image.yml").read_text())["jobs"]["resolve"]["outputs"]
         for k in ("bases", "syntax", "final_base", "remote_adds"):
-            self.assertEqual(outs[k], "${{ steps.r.outputs." + k + " }}")
+            self.assertEqual(outs.get(k), "${{ steps.r.outputs." + k + " }}", f"resolve job output {k} is missing or mis-wired; build/buildcheck would read an empty value")
 
 
 class RescanWithoutSecrets(unittest.TestCase):

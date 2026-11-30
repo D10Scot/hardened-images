@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -313,25 +314,21 @@ class VerifyBasesDiffIds(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "ids.json"
             argv = ["vb", "--dhi-bases", json.dumps([other, base]), "--platforms", "linux/amd64", "--key", str(ROOT / "keys/dhi.pub"), "--expected-key-sha256", "1d02bbccf149283ae6288d96264dcad3fb23ee1911d90324a48eab28e4cb8a5f", "--final-base", base, "--diff-ids-out", str(out), "--hardening", str(Path(d) / "none.yaml")]
-            old_argv, old_env = sys.argv, dict(vb.os.environ)
-            sys.argv = argv
-            vb.os.environ.update(DHI_USERNAME="u", DHI_TOKEN="t")
+            old_argv = sys.argv
             try:
-                with contextlib.redirect_stdout(io.StringIO()):
+                with unittest.mock.patch.dict(vb.os.environ, {"DHI_USERNAME": "u", "DHI_TOKEN": "t"}), contextlib.redirect_stdout(io.StringIO()):
+                    sys.argv = argv
                     self.assertEqual(vb.main(), 0)
+                    self.assertTrue(out.exists(), "verify_bases must write the --diff-ids-out file once every gate passed")
+                    self.assertEqual(json.loads(out.read_text()), {"linux/amd64": ids})
+                    self.assertEqual(seen, {other: False, base: True}, "only the final base's diff_ids may be collected (the other base must be gated without diff_ids)")
+                    # a final base that was never gated must fail, not write an empty file
+                    out.unlink()
+                    sys.argv = argv[:argv.index("--final-base") + 1] + ["dhi.io/static:9@sha256:" + "9" * 64] + argv[argv.index("--final-base") + 2:]
+                    self.assertEqual(vb.main(), 1, "a final base that is not among the gated dhi.io bases must fail the gate")
+                    self.assertFalse(out.exists(), "no diff-ids file may be written when the gate fails")
             finally:
                 sys.argv = old_argv
-            self.assertEqual(json.loads(out.read_text()), {"linux/amd64": ids})
-            self.assertEqual(seen, {other: False, base: True})
-            # a final base that was never gated must fail, not write an empty file
-            out.unlink()
-            sys.argv = argv[:argv.index("--final-base") + 1] + ["dhi.io/static:9@sha256:" + "9" * 64] + argv[argv.index("--final-base") + 2:]
-            try:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(vb.main(), 1)
-            finally:
-                sys.argv = old_argv
-            self.assertFalse(out.exists())
 
     def test_main_writes_the_file_and_requires_both_flags(self):
         r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/verify_bases.py"), "--dhi-bases", "[]", "--platforms", "linux/amd64", "--key", str(ROOT / "keys/dhi.pub"), "--expected-key-sha256", "1d02bbccf149283ae6288d96264dcad3fb23ee1911d90324a48eab28e4cb8a5f", "--final-base", "dhi.io/static:1@sha256:" + "0" * 64], capture_output=True, text=True, env={"DHI_USERNAME": "u", "DHI_TOKEN": "t", "PATH": "/usr/bin"})
@@ -456,7 +453,7 @@ class BuildCheck(unittest.TestCase):
             return scan_tools("buildcheck", "--metadata", str(m), "--archive", str(tar), "--platform", "linux/amd64", "--bases", json.dumps([{"ref": self.B}]), "--syntax", self.SYN, "--remote-adds", json.dumps(self.ADDS if adds is None else adds), "--final-diff-ids", json.dumps({"linux/amd64": base_ids or self.BASE_IDS}))
 
     def red(self, r, fragment):
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 1, f"buildcheck passed but must fail with {fragment!r}: {r.stdout}{r.stderr}")
         self.assertIn("::error::buildcheck:", r.stdout)
         self.assertIn(fragment, r.stdout)
 
@@ -509,7 +506,7 @@ class BuildCheck(unittest.TestCase):
     def test_image_sharing_only_the_first_base_layer_is_red(self):
         two = ["sha256:" + "d" * 64, "sha256:" + "e" * 64]
         self.red(self.run_check(ids=[two[0], "sha256:" + "9" * 64, "sha256:" + "f" * 64], base_ids=two), "rootfs.diff_ids do not start with the verified final base's 2 layers")
-        self.assertEqual(self.run_check(ids=two + ["sha256:" + "f" * 64], base_ids=two).returncode, 0)
+        self.assertEqual(self.run_check(ids=two + ["sha256:" + "f" * 64], base_ids=two).returncode, 0, "an image whose layers start with all of the base's layers is green")
 
     def test_image_shorter_than_the_base_prefix_is_red(self):
         self.red(self.run_check(ids=[]), "rootfs.diff_ids do not start with")

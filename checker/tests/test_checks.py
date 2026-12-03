@@ -256,6 +256,12 @@ class VerifyBasesRedirectAuth(unittest.TestCase):
             def do_GET(self):
                 cls.seen["cdn"] = self.headers.get("Authorization")
                 a = self.headers.get("Authorization")
+                if self.path.startswith("/gone"):
+                    body = b"<Error><Code>AccessDenied</Code></Error>"
+                    self.send_response(403); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+                if self.path.startswith("/echo"):
+                    body = json.dumps({"errors": [{"code": self.path.split("=", 1)[1]}]}).encode()  # registry JSON: no length cap in the parse
+                    self.send_response(400); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
                 code, body = (400, f"<Error><Code>InvalidArgument</Code><Message>bad {a}</Message></Error>".encode()) if a else (200, b"blob")
                 self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
 
@@ -268,6 +274,8 @@ class VerifyBasesRedirectAuth(unittest.TestCase):
             def do_GET(self):
                 if self.path == "/v2/r/blobs/x":  # off-origin redirect, signed-URL style
                     self.send_response(307); self.send_header("Location", f"http://127.0.0.1:{cls.cdn.server_port}/b?sig=1"); self.end_headers()
+                elif self.path == "/v2/r/blobs/gone":  # off-origin redirect, then the CDN refuses
+                    self.send_response(307); self.send_header("Location", f"http://127.0.0.1:{cls.cdn.server_port}/gone?sig=1"); self.end_headers()
                 elif self.path == "/v2/r/same":  # same-origin redirect
                     self.send_response(307); self.send_header("Location", "/v2/r/authed"); self.end_headers()
                 else:
@@ -305,9 +313,20 @@ class VerifyBasesRedirectAuth(unittest.TestCase):
         with self.assertRaises(self.vb.Gate) as cm:
             self.vb.http(cdn, "s3cr3t-token")
         msg = str(cm.exception)
-        self.assertIn("code InvalidArgument", msg, "the storage <Code> is not reported")
         self.assertNotIn("s3cr3t-token", msg, "the error body (which echoes the token) leaked into the Gate message")
         self.assertNotIn("sig=1", msg, "the signed query leaked into the Gate message")
+        self.assertIn("code InvalidArgument", msg, "the storage <Code> is not reported")
+
+    def test_error_after_a_redirect_names_the_cdn_not_the_registry(self):
+        with self.assertRaisesRegex(self.vb.Gate, rf"HTTP 403 for {re.escape(self.base)}/v2/r/blobs/gone \(answered by 127\.0\.0\.1:{self.cdn.server_port}, code AccessDenied\)$"):
+            self.vb.http(f"{self.base}/v2/r/blobs/gone", "t")
+
+    def test_an_error_code_that_is_not_a_plain_symbol_is_not_printed(self):
+        tok = "eyJhbGciOiJSUzI1NiJ9." + "x" * 80  # a JWT-shaped value echoed as the <Code>
+        with self.assertRaises(self.vb.Gate) as cm:
+            self.vb.http(f"http://127.0.0.1:{self.cdn.server_port}/echo?c={tok}", None)
+        self.assertNotIn(tok, str(cm.exception), "an over-long or non-symbolic <Code> was printed")
+        self.assertIn("code ?)", str(cm.exception))
 
 
 class VerifyBasesDiffIds(unittest.TestCase):

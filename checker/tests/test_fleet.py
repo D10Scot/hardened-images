@@ -1,0 +1,308 @@
+"""Tests for the scheduled fleet job: scripts/fleet.py decision logic and the shape of .github/workflows/fleet.yml.
+Each wrong edit named `test_mutation_*` must redden the structural check it targets."""
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("fleet", ROOT / "scripts" / "fleet.py")
+fleet = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fleet)
+
+IMAGES = ["audiobookshelf", "sonarr", "radarr", "traefik"]
+
+
+def repo(name, org="D10Scot", archived=False):
+    return {"name": name, "full_name": f"{org}/{name}", "archived": archived}
+
+
+# Shape sampled from GET /repos/D10Scot/hardened-images/issues on 2026-12-03: the list includes pull requests
+# (key `pull_request` present), labels are objects with `name`, and the body can be null.
+def issue(number, title, body="", labels=("fleet",), pr=False):
+    d = {"number": number, "title": title, "body": body, "state": "open", "labels": [{"name": n} for n in labels]}
+    if pr:
+        d["pull_request"] = {"url": "x"}
+    return d
+
+
+def result(name, findings, ids=("C03", "C12")):
+    return {"repo": name, "slug": f"D10Scot/{name}", "ids": list(ids), "findings": findings}
+
+
+F12 = {"id": "C12", "file": "-", "line": 0, "message": "repository auto-merge is off"}
+F03 = {"id": "C03", "file": ".github/workflows/build.yml", "line": 12, "message": "central SHA abc not found"}
+
+
+class SelectTargets(unittest.TestCase):
+    repos = [repo("audiobookshelf-hardened"), repo("sonarr-hardened"), repo("hardened-images"), repo("homelab"),
+             repo("old-hardened", archived=True), repo("evil-hardened", org="Other"), repo("radarr-hardened")]
+
+    def test_central_first_and_only_onboarded_image_repos_follow(self):
+        s = fleet.select_targets(self.repos, {"D10Scot/sonarr-hardened", "D10Scot/audiobookshelf-hardened"})
+        self.assertEqual([m["repo"] for m in s["include"]], ["hardened-images", "audiobookshelf-hardened", "sonarr-hardened"])
+        self.assertEqual(s["not_onboarded"], ["radarr-hardened"])
+
+    def test_central_is_judged_on_c12_only_with_its_required_check_and_images_on_c03_c12_online(self):
+        m = fleet.select_targets(self.repos, {"D10Scot/sonarr-hardened"})["include"]
+        self.assertEqual((m[0]["ids"], m[0]["online"], m[0]["required_checks"]), ("C12", "false", "ci / result"))
+        self.assertEqual((m[1]["ids"], m[1]["online"], m[1]["required_checks"]), ("C03,C12", "true", ""))
+
+    def test_foreign_owner_archived_and_non_suffix_repos_are_never_targets(self):
+        s = fleet.select_targets(self.repos, {"D10Scot/evil-hardened", "Other/evil-hardened", "D10Scot/old-hardened", "D10Scot/homelab"})
+        self.assertEqual([m["repo"] for m in s["include"]], ["hardened-images"])
+
+    def test_nothing_onboarded_still_checks_central_and_lists_everyone_else(self):
+        s = fleet.select_targets(self.repos, set())
+        self.assertEqual(len(s["include"]), 1)
+        self.assertEqual(s["not_onboarded"], ["audiobookshelf-hardened", "radarr-hardened", "sonarr-hardened"])
+
+
+class HasMarker(unittest.TestCase):
+    def check(self, status, body):
+        orig = fleet._get
+        fleet._get = lambda path, token: (status, body)
+        try:
+            return fleet.has_marker("D10Scot/x-hardened", "t")
+        finally:
+            fleet._get = orig
+
+    def test_file_is_onboarded_missing_and_directory_are_not(self):
+        self.assertTrue(self.check(200, {"type": "file"}))
+        self.assertFalse(self.check(404, None))
+        self.assertFalse(self.check(200, [{"type": "file"}]))
+
+    def test_an_api_refusal_is_an_error_not_a_quiet_not_onboarded(self):
+        for st in (401, 403, 500):
+            with self.assertRaises(fleet.FleetError):
+                self.check(st, None)
+
+
+class Filter(unittest.TestCase):
+    def test_keeps_only_requested_ids_and_is_ordered(self):
+        raw = [{"id": "C01", "file": "README.md", "line": 1, "message": "m"}, F12, F03]
+        self.assertEqual([f["id"] for f in fleet.filter_findings(raw, {"C03", "C12"})], ["C03", "C12"])
+        self.assertEqual([f["id"] for f in fleet.filter_findings(raw, {"C12"})], ["C12"])
+
+
+class Plan(unittest.TestCase):
+    def test_drift_with_no_issue_creates_one_titled_and_bodied_per_repo(self):
+        p = fleet.plan([result("sonarr-hardened", [F12])], ["sonarr-hardened"], [])
+        self.assertEqual(len(p["actions"]), 1)
+        a = p["actions"][0]
+        self.assertEqual((a["op"], a["title"]), ("create", "[fleet] sonarr-hardened"))
+        self.assertIn("repository auto-merge is off", a["body"])
+        self.assertIn("D10Scot/sonarr-hardened", a["body"])
+
+    def test_drift_with_unchanged_issue_is_a_noop_and_changed_body_updates(self):
+        body = fleet.issue_body("D10Scot/sonarr-hardened", ["C03", "C12"], [F12])
+        same = [issue(7, "[fleet] sonarr-hardened", body.replace("\n", "\r\n"))]
+        self.assertEqual(fleet.plan([result("sonarr-hardened", [F12])], ["sonarr-hardened"], same)["actions"], [])
+        old = [issue(7, "[fleet] sonarr-hardened", "stale")]
+        a = fleet.plan([result("sonarr-hardened", [F12, F03])], ["sonarr-hardened"], old)["actions"]
+        self.assertEqual([(x["op"], x["number"]) for x in a], [("update", 7)])
+
+    def test_clean_closes_the_existing_issue_with_a_comment_and_does_nothing_without_one(self):
+        a = fleet.plan([result("sonarr-hardened", [])], ["sonarr-hardened"], [issue(7, "[fleet] sonarr-hardened")])["actions"]
+        self.assertEqual([(x["op"], x["number"]) for x in a], [("close", 7)])
+        self.assertIn("Clean", a[0]["comment"])
+        self.assertEqual(fleet.plan([result("sonarr-hardened", [])], ["sonarr-hardened"], [])["actions"], [])
+
+    def test_pull_requests_and_unlabelled_issues_with_the_same_title_are_not_ours(self):
+        other = [issue(3, "[fleet] sonarr-hardened", pr=True), issue(4, "[fleet] sonarr-hardened", labels=())]
+        a = fleet.plan([result("sonarr-hardened", [F12])], ["sonarr-hardened"], other)["actions"]
+        self.assertEqual([x["op"] for x in a], ["create"])
+        self.assertEqual(fleet.plan([result("sonarr-hardened", [])], ["sonarr-hardened"], other)["actions"], [])
+
+    def test_issue_of_one_repo_is_never_touched_by_another_repos_result(self):
+        a = fleet.plan([result("radarr-hardened", [])], ["radarr-hardened"], [issue(7, "[fleet] sonarr-hardened")])["actions"]
+        self.assertEqual(a, [])
+
+    def test_no_result_for_a_target_means_missing_and_the_issue_is_left_alone(self):
+        p = fleet.plan([], ["sonarr-hardened"], [issue(7, "[fleet] sonarr-hardened")])
+        self.assertEqual((p["actions"], p["missing"]), ([], ["sonarr-hardened"]))
+
+    def test_duplicate_open_issues_keep_the_oldest_and_close_the_rest(self):
+        body = fleet.issue_body("D10Scot/sonarr-hardened", ["C03", "C12"], [F12])
+        dup = [issue(9, "[fleet] sonarr-hardened", body), issue(5, "[fleet] sonarr-hardened", body)]
+        a = fleet.plan([result("sonarr-hardened", [F12])], ["sonarr-hardened"], dup)["actions"]
+        self.assertEqual([(x["op"], x["number"]) for x in a], [("close", 9)])
+
+    def test_body_escapes_table_breaking_characters(self):
+        b = fleet.issue_body("D10Scot/x", ["C12"], [{"id": "C12", "file": "-", "line": 0, "message": "a | b\nc"}])
+        self.assertIn("a \\| b c", b)
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(ROOT / "scripts/fleet.py"), *args], capture_output=True, text=True)
+
+    def test_filter_writes_the_result_file_and_rejects_non_json_checker_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw, out = Path(d) / "raw.json", Path(d) / "r" / "x.json"
+            raw.write_text(json.dumps([F12, {"id": "C01", "file": "README.md", "line": 1, "message": "m"}]))
+            r = self.run_cli("filter", "--repo", "x", "--slug", "D10Scot/x", "--ids", "C12", "--input", str(raw), "--output", str(out))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual([f["id"] for f in json.loads(out.read_text())["findings"]], ["C12"])
+            raw.write_text("checker: 3 finding(s)\n")
+            r = self.run_cli("filter", "--repo", "x", "--slug", "D10Scot/x", "--ids", "C12", "--input", str(raw), "--output", str(out))
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("is not JSON", r.stdout)
+
+    def test_plan_end_to_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "res").mkdir()
+            (d / "res" / "a.json").write_text(json.dumps(result("sonarr-hardened", [F12])))
+            (d / "issues.json").write_text("[]")
+            r = self.run_cli("plan", "--results", str(d / "res"), "--issues", str(d / "issues.json"), "--targets", "sonarr-hardened,radarr-hardened", "--output", str(d / "plan.json"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = json.loads((d / "plan.json").read_text())
+            self.assertEqual(([a["op"] for a in p["actions"]], p["missing"]), (["create"], ["radarr-hardened"]))
+
+
+# ---------------------------------------------------------------- workflow shape
+APP_ACTION = "actions/create-github-app-token@"
+APP_PERMS = {"permission-administration": "read", "permission-contents": "read", "permission-metadata": "read"}
+
+
+def fleet_problems(doc: dict, text: str) -> list[str]:
+    out = []
+    on = doc.get(True) or doc.get("on") or {}  # PyYAML reads the key `on` as True
+    if "schedule" not in on or "workflow_dispatch" not in on:
+        out.append("triggers must be schedule and workflow_dispatch")
+    if doc.get("permissions") != {}:
+        out.append("top-level permissions must be {}")
+    jobs = doc["jobs"]
+    for jn, job in jobs.items():
+        perms = job.get("permissions")
+        if perms is None:
+            out.append(f"{jn}: no job-level permissions")
+            continue
+        if any(v == "write" and k != "issues" for k, v in perms.items()):
+            out.append(f"{jn}: grants a write scope other than issues: {perms}")
+        if perms.get("issues") == "write" and jn != "report":
+            out.append(f"{jn}: issues: write is only for the report job")
+        if jn == "report" and perms.get("issues") != "write":
+            out.append("report: needs issues: write")
+        for st in job.get("steps") or []:
+            u = str(st.get("uses", ""))
+            if u and not re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u):
+                out.append(f"{jn}: `{u}` is not pinned to a 40-hex SHA")
+            if u.startswith("actions/checkout@") and (st.get("with") or {}).get("persist-credentials") is not False:
+                out.append(f"{jn}: checkout without persist-credentials: false")
+            if u.startswith(APP_ACTION):
+                w = st.get("with") or {}
+                if jn != "check":
+                    out.append(f"{jn}: only the check job may mint an App token (discovery uses the public org listing, report holds issues: write)")
+                if w.get("owner") != "D10Scot":
+                    out.append(f"{jn}: App token must name owner D10Scot")
+                if not str(w.get("client-id", "")).startswith("${{ secrets.FLEET_APP_CLIENT_ID"):
+                    out.append(f"{jn}: client-id must come from secrets.FLEET_APP_CLIENT_ID")
+                if "FLEET_APP_PRIVATE_KEY" not in str(w.get("private-key", "")):
+                    out.append(f"{jn}: private-key must come from secrets.FLEET_APP_PRIVATE_KEY")
+                perm = {k: v for k, v in w.items() if k.startswith("permission-")}
+                if perm != APP_PERMS:
+                    out.append(f"{jn}: App token permissions {perm} != {APP_PERMS}")
+                if jn == "check" and w.get("repositories") != "${{ matrix.repo }}":
+                    out.append("check: App token must be scoped to the matrix repo")
+    steps = jobs["discover"]["steps"]
+    pre = [i for i, s in enumerate(steps) if "FLEET_APP_PRIVATE_KEY" in str((s.get("env") or {}).values()) and "run" in s]
+    if not pre:
+        out.append("discover: the secrets preflight is missing (the run must fail loudly, before any matrix job, when the App secrets are absent)")
+    elif "exit 1" not in steps[pre[0]]["run"] or "::error::" not in steps[pre[0]]["run"] or "FLEET_APP_CLIENT_ID" not in steps[pre[0]]["run"]:
+        out.append("discover: the preflight must fail with a named ::error::")
+    if "${{" in "\n".join(s.get("run", "") for j in jobs.values() for s in j.get("steps") or []):
+        out.append("a run: block interpolates ${{ }} directly; pass it through env")
+    return out
+
+
+class FleetWorkflow(unittest.TestCase):
+    path = ROOT / ".github/workflows/fleet.yml"
+    text = path.read_text()
+    doc = yaml.safe_load(text)
+
+    def mutated(self, fn):
+        d = copy.deepcopy(self.doc)
+        fn(d)
+        return fleet_problems(d, self.text)
+
+    def test_workflow_is_clean(self):
+        self.assertEqual(fleet_problems(self.doc, self.text), [])
+
+    def test_job_graph_and_issue_label(self):
+        self.assertEqual(set(self.doc["jobs"]), {"discover", "check", "report", "result"})
+        self.assertIn("labels: ['fleet']", self.text)
+        self.assertIn("cancelled()", self.doc["jobs"]["report"]["if"])
+
+    def test_mutation_top_level_permissions_removed(self):
+        self.assertTrue(any("top-level" in p for p in self.mutated(lambda d: d.pop("permissions"))))
+
+    def test_mutation_issues_write_on_check_job(self):
+        self.assertTrue(any("only for the report job" in p for p in self.mutated(lambda d: d["jobs"]["check"]["permissions"].update(issues="write"))))
+
+    def test_mutation_contents_write_on_discover(self):
+        self.assertTrue(any("write scope other than issues" in p for p in self.mutated(lambda d: d["jobs"]["discover"]["permissions"].update(contents="write"))))
+
+    def test_mutation_app_token_unscoped_in_check(self):
+        def m(d):
+            for s in d["jobs"]["check"]["steps"]:
+                if str(s.get("uses", "")).startswith(APP_ACTION):
+                    s["with"].pop("repositories")
+        self.assertTrue(any("scoped to the matrix repo" in p for p in self.mutated(m)))
+
+    def test_mutation_app_gets_write_permission(self):
+        def m(d):
+            for s in d["jobs"]["check"]["steps"]:
+                if str(s.get("uses", "")).startswith(APP_ACTION):
+                    s["with"]["permission-administration"] = "write"
+        self.assertTrue(any("permissions" in p and "!=" in p for p in self.mutated(m)))
+
+    def test_mutation_discover_mints_an_app_token(self):
+        def m(d):
+            d["jobs"]["discover"]["steps"].append(copy.deepcopy(d["jobs"]["check"]["steps"][2]))
+        self.assertTrue(any("discover: only the check job" in p for p in self.mutated(m)))
+
+    def test_mutation_action_pinned_to_tag(self):
+        def m(d):
+            d["jobs"]["check"]["steps"][2]["uses"] = "actions/create-github-app-token@v3"
+        self.assertTrue(any("not pinned" in p for p in self.mutated(m)))
+
+    def test_mutation_checkout_persists_credentials(self):
+        def m(d):
+            d["jobs"]["check"]["steps"][3]["with"]["persist-credentials"] = True
+        self.assertTrue(any("persist-credentials" in p for p in self.mutated(m)))
+
+    def test_mutation_preflight_removed_or_made_silent(self):
+        def gone(d):
+            d["jobs"]["discover"]["steps"] = [s for s in d["jobs"]["discover"]["steps"] if "FLEET_APP_PRIVATE_KEY" not in str((s.get("env") or {}).values()) or "uses" in s]
+        self.assertTrue(any("preflight" in p for p in self.mutated(gone)))
+
+        def silent(d):
+            for s in d["jobs"]["discover"]["steps"]:
+                if "run" in s and "FLEET_APP_PRIVATE_KEY" in str((s.get("env") or {}).values()):
+                    s["run"] = s["run"].replace("exit 1", "exit 0")
+        self.assertTrue(any("named ::error::" in p for p in self.mutated(silent)))
+
+    def test_mutation_report_mints_an_app_token(self):
+        def m(d):
+            d["jobs"]["report"]["steps"].append(copy.deepcopy(d["jobs"]["check"]["steps"][2]))
+        self.assertTrue(any("report: only the check job" in p for p in self.mutated(m)))
+
+    def test_mutation_expression_in_run_is_flagged(self):
+        def m(d):
+            d["jobs"]["check"]["steps"][-2]["run"] = 'echo "${{ matrix.slug }}"'
+        self.assertTrue(any("interpolates" in p for p in self.mutated(m)))
+
+
+if __name__ == "__main__":
+    unittest.main()

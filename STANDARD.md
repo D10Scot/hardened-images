@@ -670,6 +670,7 @@ default.
 | --- | --- | --- | --- |
 | Rebuild | `build.yml` `schedule` | weekly, Mon 03:00 UTC | Runs the full pipeline from `main`, then publishes and records the reproducibility comparison (4.6). |
 | Rescan | `rescan.yml` `schedule` | weekly, Mon 05:00 UTC, plus `workflow_dispatch` | Runs section 5 and opens or closes `cve` issues. |
+| Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online plus C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
 | Renovate | Mend app | `schedule: ["before 6am on monday"]` in the preset | Opens bump PRs. |
 
 ---
@@ -801,7 +802,7 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | C09 | Ignore files: every Trivy entry has `statement` and `expired_at`, is not expired, and expires at most 90 days after its last change (via `git log`). The Grype id set equals the Trivy id set, and every Grype rule has a `reason`. | off |
 | C10 | `docs/VERIFY.md` contains the generated identity block for this repo byte for byte. `docs/SLSA.md` says either "observed" with a digest and date, or "Designed for L3, not observed:". | off |
 | C11 | `docs/known-defects.md` has the required table header. Its "Deviations" rows match `hardening.yaml.exceptions`. | off |
-| C12 | The ruleset matches 12.3: active, no bypass, required checks bound to integration 15368. Auto-merge is on. Default workflow permissions are read. | **on** (central scheduled job across all `*-hardened` repos) |
+| C12 | The ruleset matches 12.3: active, no bypass, required checks bound to integration 15368. Auto-merge is on. Default workflow permissions are read. | **on** (`fleet.yml`, weekly, across this repo and every onboarded `*-hardened` repo) |
 
 **Break-checks (required):** for each check ID, `checker/tests/` holds a conformant
 fixture repo and one mutation per check, named after the wrong edit it makes, for

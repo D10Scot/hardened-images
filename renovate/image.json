@@ -35,6 +35,11 @@
       "automerge": false
     },
     {
+      "description": "OD-1 (decided 2026-12-03): no release-age wait for dhi.io. Its digests are gated by verify-bases (6.3), scan and smoke before merge; vendor CVE fixes should not wait. minimumReleaseAge null is the documented 'no age check' (0 days is treated the same).",
+      "matchPackageNames": ["dhi.io/**"],
+      "minimumReleaseAge": null
+    },
+    {
       "description": "Base image digest bumps automerge after the age wait and green required checks",
       "matchDatasources": ["docker"],
       "matchUpdateTypes": ["digest", "pinDigest"],

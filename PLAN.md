@@ -286,7 +286,7 @@ not add a PAT silently.
 
 ## Dependencies on the user (also returned as user_actions)
 
-- **OD-1:** decide the `dhi.io` release-age policy after C8 reports its sample.
+- **OD-1:** DECIDED 2026-12-03: no release-age wait for `dhi.io` (STANDARD 10.5).
 - **OD-2:** add the DHI token to the Mend Renovate org secrets when Renovate is installed.
 - **OD-4:** vulnerability DB source: upstream (the default) or docker-ansible's private
   `ghcr.io/d10scot/trivy-db` mirror, made public or shared.

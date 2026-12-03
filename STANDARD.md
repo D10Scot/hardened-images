@@ -581,6 +581,7 @@ Image repos pin the preset to a central release tag. The preset contains:
   `internalChecksFilter: "strict"`. With these, no branch is created until the age has
   passed. That matters because platform automerge enqueues GitHub auto-merge at PR
   creation, so the age must be satisfied before the PR exists.
+  The one exception is `dhi.io/**`, which has no age wait (10.5).
 - `automergeType: "pr"`, `platformAutomerge: true`, `automergeStrategy: "squash"`, and
   `rebaseWhen: "behind-base-branch"`, which is needed with strict required checks.
 - `osvVulnerabilityAlerts: true`.
@@ -641,26 +642,26 @@ which needs admin rights (Renovate docs `mend-hosted/credentials.md`, checked
 2026-11-29). The config references them as `{{ secrets.DHI_TOKEN }}`. **User action**, see
 the open decision OD-2.
 
-### 10.5 OPEN DECISION OD-1: release age on `dhi.io` digests
+### 10.5 Decided (2026-12-03): no release-age wait for `dhi.io`
 
 Renovate ages a digest bump against the timestamp of the matched version. Docker Hub
 supplies one (`tag_last_pushed`). Registries that do not, such as GHCR, Quay and ECR,
 "cannot be aged", and under `timestamp-required` "these digest updates are held
 indefinitely" (Renovate docs, minimum-release-age.md). Whether `dhi.io` supplies a
-timestamp has **not been sampled** (PLAN task C8). If it does not:
+timestamp was never sampled (PLAN task C8), and the owner decided on 2026-12-03 that it
+does not matter: **`dhi.io` packages have no release-age wait.**
 
-- Keeping `timestamp-required` means DHI base patches never arrive, which defeats T3.
-- Switching `dhi.io` to `timestamp-optional` removes the 7-day cooldown the user chose
-  for base digests.
-- The proposed compromise, which needs the user's decision: `timestamp-optional`
-  scoped to `matchRegistryUrls: ["https://dhi.io"]` **and** `matchUpdateTypes:
-  ["digest"]` only, with automerge kept. The compensating controls are that every new
-  DHI digest must pass the section 6.3 gate (signed L3 provenance and a PASSED VSA),
-  then our full scan and smoke gate, before it merges. DHI digest bumps are mostly
-  vendor CVE fixes, where a 7-day hold is itself a risk.
+The preset sets a `packageRules` entry with `matchPackageNames: ["dhi.io/**"]` and
+`minimumReleaseAge: null`. Renovate documents `0 days` as treated the same as `null`
+(configuration-options, `minimumReleaseAge`). `matchPackageNames` is used rather than
+`matchRegistryUrls` because a Docker dependency's package name carries its registry
+host, so the match does not depend on how the manager fills `registryUrls`. Everything
+else keeps the 7-day `timestamp-required` policy.
 
-Until the user decides, the preset keeps `timestamp-required`. That is the fail-safe
-default.
+Rationale: DHI digest bumps are mostly vendor CVE fixes, where a 7-day hold is itself a
+risk, and every new DHI digest must pass the section 6.3 gate (signed L3 provenance and
+a PASSED VSA), then our full scan and smoke gate, before it merges. Automerge is kept.
+Configured but unobserved: no image repo runs Renovate yet (KD-009).
 
 ---
 
@@ -834,7 +835,7 @@ The central repo is held to the same standard as the image repos, adapted to it.
 
 | ID | Item | Default until decided |
 | --- | --- | --- |
-| OD-1 | `dhi.io` digest release age (10.5) | `timestamp-required`, so DHI digests may stall. |
+| OD-1 | `dhi.io` digest release age (10.5) | DECIDED 2026-12-03: no release-age wait for `dhi.io`; all else 7 days. |
 | OD-2 | The Mend-hosted Renovate app needs the DHI token in the Mend portal's org secrets (10.4). | Renovate cannot look up `dhi.io` until the user adds it. |
 | OD-3 | A permanent canary caller repo is needed to sample identities across repos (PLAN C1). The proposed name, `D10Scot/canary-hardened`, does not follow the `<app>-hardened` naming rule. Alternative: use the first real image repo as the sample. | Use the first real image repo. No extra repo. |
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |

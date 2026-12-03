@@ -2,7 +2,7 @@ name: rescan-image
 
 # Reusable workflow (STANDARD 5): rescan the published rolling tags with today's vulnerability DB and open,
 # update or close one `cve` issue per image digest. Never holds id-token or packages: write.
-# NOT YET EXERCISED against a published image (nothing is published yet); see docs/known-defects.md KD-004.
+# NOT YET EXERCISED against a published image; see docs/known-defects.md KD-004.
 
 on:
   workflow_call:

@@ -132,7 +132,7 @@ class MutableTools(unittest.TestCase):
 
 # ---------------------------------------------------------------- regctl login flag
 # regctl spells it --pass-stdin; docker's --password-stdin is "unknown flag" (run 46395406830, publish job).
-REGCTL_LOGIN_RE = re.compile(r"regctl\w*\"?\s+registry\s+login\b", re.I)  # the wrapper fn or "$REGCTL_IMAGE" registry login
+REGCTL_LOGIN_RE = re.compile(r"regctl\w*\}?\"?\s+registry\s+login\b", re.I)  # the wrapper fn, "$REGCTL_IMAGE" or "${REGCTL_IMAGE}"
 
 
 def regctl_login_problems(files) -> list[str]:
@@ -181,8 +181,9 @@ def syft_problems(files) -> list[str]:
         # join `\` continuations so one docker run is one logical line
         text = re.sub(r"\\\n\s*", " ", Path(p).read_text())
         for n, line in enumerate(text.splitlines(), 1):
-            if "$SYFT_IMAGE" in line and "--user" in line:
-                if not re.search(r"-v \S+:/tmp\b", line):
+            if re.search(r"\$\{?SYFT_IMAGE\b", line) and "--user" in line:
+                # a writable mount AT /tmp: not :/tmp:ro, not :/tmp/sub
+                if not re.search(r"-v \S+:/tmp\"?(\s|$)", line):
                     out.append(f"{Path(p).name}: non-root syft run mounts no writable /tmp (stereoscope unpacks there)")
                 if "-e HOME=" not in line:
                     out.append(f"{Path(p).name}: non-root syft run sets no writable HOME (cache dir)")
@@ -200,6 +201,13 @@ class SyftNonRoot(unittest.TestCase):
             p = Path(d) / "x.yml"
             p.write_text('run: docker run --rm --user "$(id -u)" -v "$PWD/sbom:/sbom" -e HOME=/h \\\n  "$SYFT_IMAGE" scan x\n')
             self.assertTrue(any("writable /tmp" in x for x in syft_problems([p])))
+
+    def test_mutation_read_only_or_sub_path_tmp_and_braced_image_are_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.yml"
+            p.write_text('a: docker run --user "$(id -u)" -v "$T:/tmp:ro" -e HOME=/h "$SYFT_IMAGE" scan x\n'
+                         'b: docker run --user "$(id -u)" -v "$T:/tmp/x" -e HOME=/h "${SYFT_IMAGE}" scan x\n')
+            self.assertEqual(len([x for x in syft_problems([p]) if "writable /tmp" in x]), 2)
 
 
 # ---------------------------------------------------------------- verify-fixture reads a private GHCR package
@@ -224,6 +232,11 @@ class VerifyFixtureAuth(unittest.TestCase):
         doc = yaml.safe_load((WF / "ci.yml").read_text())
         doc["jobs"]["verify-fixture"]["steps"] = [s for s in doc["jobs"]["verify-fixture"]["steps"] if "docker login" not in str(s.get("run", ""))]
         self.assertTrue(any("log in to ghcr.io" in x for x in self.problems(doc)))
+
+    def test_mutation_attestations_read_removed_is_flagged(self):
+        doc = yaml.safe_load((WF / "ci.yml").read_text())
+        doc["jobs"]["verify-fixture"]["permissions"].pop("attestations")
+        self.assertTrue(any("attestations: read" in x for x in self.problems(doc)))
 
 
 # ---------------------------------------------------------------- Renovate coverage and bump simulation (B5)

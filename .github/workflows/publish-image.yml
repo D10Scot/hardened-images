@@ -512,7 +512,7 @@ jobs:
           REPO="ghcr.io/d10scot/$IMAGE"
           mkdir -p "$RUNNER_TEMP/regctl-home"
           regctl() { docker run --rm -i -v "$RUNNER_TEMP/regctl-home:/home/regctl" -v "$PWD/art:/art:ro" -e HOME=/home/regctl --user "$(id -u):$(id -g)" "$REGCTL_IMAGE" "$@"; }
-          printf '%s' "$GH_TOKEN" | regctl registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$GH_TOKEN" | regctl registry login ghcr.io -u "$GITHUB_ACTOR" --pass-stdin
           refs=(); subjects='[]'
           for row in $(jq -c '.[]' <<<"$MATRIX"); do
             plat=$(jq -r .platform <<<"$row"); arch=$(jq -r .arch <<<"$row")
@@ -608,8 +608,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
           have=$("$RUNNER_TEMP/venv/bin/python" -I central/scripts/scan_tools.py digests art/image.tar | jq -r .manifest_digest)
           [ "$have" = "$WANT" ] || { echo "::error::archive manifest digest $have != published $WANT"; exit 1; }
-          mkdir -p sbom
-          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/art:/art:ro" -v "$PWD/sbom:/sbom" "$SYFT_IMAGE" scan oci-archive:/art/image.tar \
+          mkdir -p sbom "$RUNNER_TEMP/syft-tmp" "$RUNNER_TEMP/syft-home"
+          # Non-root syft needs a writable /tmp (stereoscope unpacks the archive there) and HOME (cache).
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/art:/art:ro" -v "$PWD/sbom:/sbom" \
+            -v "$RUNNER_TEMP/syft-tmp:/tmp" -v "$RUNNER_TEMP/syft-home:/home/syft" -e HOME=/home/syft "$SYFT_IMAGE" scan oci-archive:/art/image.tar \
             -o spdx-json=/sbom/sbom.spdx.json -o cyclonedx-json=/sbom/sbom.cdx.json
       - name: Attest SBOM (SPDX)
         if: matrix.kind == 'platform'

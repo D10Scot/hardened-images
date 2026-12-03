@@ -130,6 +130,115 @@ class MutableTools(unittest.TestCase):
             self.assertTrue(any("not <image>:<tag>@sha256" in x for x in mutable_tool_problems([p])))
 
 
+# ---------------------------------------------------------------- regctl login flag
+# regctl spells it --pass-stdin; docker's --password-stdin is "unknown flag" (run 46395406830, publish job).
+REGCTL_LOGIN_RE = re.compile(r"regctl\w*\}?\"?\s+registry\s+login\b", re.I)  # the wrapper fn, "$REGCTL_IMAGE" or "${REGCTL_IMAGE}"
+
+
+def regctl_login_problems(files) -> list[str]:
+    out = []
+    for p in files:
+        for n, line in enumerate(Path(p).read_text().splitlines(), 1):
+            if not REGCTL_LOGIN_RE.search(line):
+                continue
+            words = line.split()
+            if "--password-stdin" in words:
+                out.append(f"{Path(p).name}:{n}: regctl has no --password-stdin (docker's spelling); use --pass-stdin")
+            elif "--pass-stdin" not in words:
+                out.append(f"{Path(p).name}:{n}: regctl registry login must read the token with --pass-stdin")
+    return out
+
+
+def wf_files():
+    return sorted(WF.glob("*.yml")) + sorted((ROOT / "workflows-src").glob("*.yml"))
+
+
+class RegctlLogin(unittest.TestCase):
+    def test_every_regctl_login_uses_pass_stdin(self):
+        files = wf_files()
+        self.assertTrue(any(REGCTL_LOGIN_RE.search(f.read_text()) for f in files), "no regctl login found: the check would be hollow")
+        self.assertEqual(regctl_login_problems(files), [])
+
+    def test_mutation_docker_spelling_is_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.yml"
+            p.write_text('run: printf %s "$T" | regctl registry login ghcr.io -u "$U" --password-stdin\n')
+            self.assertTrue(any("no --password-stdin" in x for x in regctl_login_problems([p])))
+
+    def test_mutation_both_spellings_and_raw_image_form_are_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.yml"
+            p.write_text('a: regctl registry login ghcr.io --pass-stdin --password-stdin\n'
+                         'b: docker run "$REGCTL_IMAGE" registry login ghcr.io -u "$U" --password-stdin\n')
+            self.assertEqual(len([x for x in regctl_login_problems([p]) if "no --password-stdin" in x]), 2)
+
+
+# ---------------------------------------------------------------- non-root syft needs a writable /tmp and HOME
+# As --user uid:gid, syft v1.57.2 fails "oci-archive: mkdir /tmp/stereoscope-…: permission denied" (reproduced locally).
+def syft_problems(files) -> list[str]:
+    out = []
+    for p in files:
+        # join `\` continuations so one docker run is one logical line
+        text = re.sub(r"\\\n\s*", " ", Path(p).read_text())
+        for n, line in enumerate(text.splitlines(), 1):
+            if re.search(r"\$\{?SYFT_IMAGE\b", line) and "--user" in line:
+                # a writable mount AT /tmp: not :/tmp:ro, not :/tmp/sub
+                if not re.search(r"-v \S+:/tmp\"?(\s|$)", line):
+                    out.append(f"{Path(p).name}: non-root syft run mounts no writable /tmp (stereoscope unpacks there)")
+                if "-e HOME=" not in line:
+                    out.append(f"{Path(p).name}: non-root syft run sets no writable HOME (cache dir)")
+    return out
+
+
+class SyftNonRoot(unittest.TestCase):
+    def test_every_non_root_syft_run_has_writable_tmp_and_home(self):
+        files = wf_files()
+        self.assertTrue(any("$SYFT_IMAGE" in f.read_text() and "--user" in f.read_text() for f in files), "no non-root syft run: check would be hollow")
+        self.assertEqual(syft_problems(files), [])
+
+    def test_mutation_missing_tmp_mount_is_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.yml"
+            p.write_text('run: docker run --rm --user "$(id -u)" -v "$PWD/sbom:/sbom" -e HOME=/h \\\n  "$SYFT_IMAGE" scan x\n')
+            self.assertTrue(any("writable /tmp" in x for x in syft_problems([p])))
+
+    def test_mutation_read_only_or_sub_path_tmp_and_braced_image_are_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.yml"
+            p.write_text('a: docker run --user "$(id -u)" -v "$T:/tmp:ro" -e HOME=/h "$SYFT_IMAGE" scan x\n'
+                         'b: docker run --user "$(id -u)" -v "$T:/tmp/x" -e HOME=/h "${SYFT_IMAGE}" scan x\n')
+            self.assertEqual(len([x for x in syft_problems([p]) if "writable /tmp" in x]), 2)
+
+
+# ---------------------------------------------------------------- verify-fixture reads a private GHCR package
+class VerifyFixtureAuth(unittest.TestCase):
+    @staticmethod
+    def problems(doc) -> list[str]:
+        job = doc["jobs"]["verify-fixture"]
+        out = []
+        if (job.get("permissions") or {}).get("attestations") != "read":
+            out.append("verify-fixture lacks attestations: read for gh attestation verify")
+        steps = job.get("steps") or []
+        login = [i for i, s in enumerate(steps) if "docker login ghcr.io" in str(s.get("run", ""))]
+        verify = [i for i, s in enumerate(steps) if "cosign verify" in str(s.get("run", ""))]
+        if not login or not verify or login[0] > verify[0]:
+            out.append("verify-fixture does not log in to ghcr.io before cosign/gh verify (first-push packages are private)")
+        return out
+
+    def test_verify_fixture_logs_in_and_can_read_attestations(self):
+        self.assertEqual(self.problems(yaml.safe_load((WF / "ci.yml").read_text())), [])
+
+    def test_mutation_login_removed_is_flagged(self):
+        doc = yaml.safe_load((WF / "ci.yml").read_text())
+        doc["jobs"]["verify-fixture"]["steps"] = [s for s in doc["jobs"]["verify-fixture"]["steps"] if "docker login" not in str(s.get("run", ""))]
+        self.assertTrue(any("log in to ghcr.io" in x for x in self.problems(doc)))
+
+    def test_mutation_attestations_read_removed_is_flagged(self):
+        doc = yaml.safe_load((WF / "ci.yml").read_text())
+        doc["jobs"]["verify-fixture"]["permissions"].pop("attestations")
+        self.assertTrue(any("attestations: read" in x for x in self.problems(doc)))
+
+
 # ---------------------------------------------------------------- Renovate coverage and bump simulation (B5)
 GH_DEFAULT = r"(^|/)(workflow-templates|\.(?:github|gitea|forgejo)/(?:workflows|actions))/.+\.ya?ml$"
 

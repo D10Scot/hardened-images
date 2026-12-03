@@ -149,8 +149,10 @@
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
           have=$("$RUNNER_TEMP/venv/bin/python" -I central/scripts/scan_tools.py digests art/image.tar | jq -r .manifest_digest)
           [ "$have" = "$WANT" ] || { echo "::error::archive manifest digest $have != published $WANT"; exit 1; }
-          mkdir -p sbom
-          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/art:/art:ro" -v "$PWD/sbom:/sbom" "$SYFT_IMAGE" scan oci-archive:/art/image.tar \
+          mkdir -p sbom "$RUNNER_TEMP/syft-tmp" "$RUNNER_TEMP/syft-home"
+          # Non-root syft needs a writable /tmp (stereoscope unpacks the archive there) and HOME (cache).
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/art:/art:ro" -v "$PWD/sbom:/sbom" \
+            -v "$RUNNER_TEMP/syft-tmp:/tmp" -v "$RUNNER_TEMP/syft-home:/home/syft" -e HOME=/home/syft "$SYFT_IMAGE" scan oci-archive:/art/image.tar \
             -o spdx-json=/sbom/sbom.spdx.json -o cyclonedx-json=/sbom/sbom.cdx.json
       - name: Attest SBOM (SPDX)
         if: matrix.kind == 'platform'

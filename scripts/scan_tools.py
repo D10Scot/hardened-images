@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Helpers for the scan/publish jobs. Subcommands: expiry, digests, fscheck, buildcheck."""
+"""Helpers for the scan/publish jobs. Subcommands: expiry, digests, fscheck, buildcheck, upstream, osvgate."""
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import hashlib
 import json
+import re
 import sys
 import tarfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checker"))
+import hlib  # noqa: E402
 import ignorefiles  # noqa: E402
 import yaml  # noqa: E402
 
@@ -163,11 +165,120 @@ def cmd_buildcheck(a) -> int:
     return 1 if bad else 0
 
 
+# ---------------------------------------------------------------- OSV-Scanner on lockfiles (STANDARD 6.2, 7)
+_ANNOTATION = re.compile(r"# renovate: datasource=(\S+) depName=(\S+)")
+_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}")
+HIGH = 7.0  # CVSS: HIGH is 7.0-8.9 and CRITICAL 9.0-10.0, the same cut as Trivy's HIGH,CRITICAL
+
+
+def cmd_upstream(a) -> int:
+    """Print `repo=<owner/repo>` and `commit=<40 hex>` of the Mode S upstream source from the Dockerfile's annotated ARG pair."""
+    text = Path(a.dockerfile).read_text()
+    raw = text.splitlines()
+    df = hlib.parse_dockerfile(text)
+    commit = hlib.arg_default(df, "APP_COMMIT")
+    ln = next((ins.line for ins in df.instrs if ins.op == "ARG" and ins.args.startswith("APP_VERSION=")), None)
+    prev = next((raw[j].strip() for j in range(ln - 2, -1, -1) if raw[j].strip()), "") if ln else ""
+    m = _ANNOTATION.match(prev)
+    if not m or m.group(1) != "github-tags" or not _REPO.fullmatch(m.group(2)):
+        print(f"::error::upstream: the line above ARG APP_VERSION must be `# renovate: datasource=github-tags depName=<owner>/<repo>`, got {prev!r}; cannot locate the upstream source for the lockfile scan")
+        return 1
+    if not commit or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        print("::error::upstream: ARG APP_COMMIT must be 40 hex")
+        return 1
+    print(f"repo={m.group(2)}")
+    print(f"commit={commit}")
+    return 0
+
+
+def _fixed_versions(vuln: dict, name: str) -> list[str]:
+    out = []
+    for aff in vuln.get("affected") or []:
+        if (aff.get("package") or {}).get("name") not in (name, None):
+            continue
+        for rng in aff.get("ranges") or []:
+            out += [str(e["fixed"]) for e in rng.get("events") or [] if isinstance(e, dict) and e.get("fixed")]
+    return out
+
+
+def osv_gate(doc: dict, ignores: list[dict]) -> tuple[list[str], list[str], dict]:
+    """The section 7 gate applied to `osv-scanner --format json`: a finding with CVSS >= 7.0 and a fixed version fails unless
+    an unexpired ignore entry (`.trivyignore.yaml`, the one record of reason and expiry) names one of its ids.
+    Returns (blocking, warnings, counts). Unrated findings (OSV carries no severity for many GO- ids) are warned, not gated."""
+    results = doc.get("results") if isinstance(doc, dict) else None
+    if not isinstance(results, list):
+        return ["osv-scanner output has no `results` list; cannot tell what was scanned, failing closed"], [], {}
+    blocking: list[str] = []
+    warnings: list[str] = []
+    counts = {"vulnerable_packages": 0, "groups": 0, "gated": 0, "ignored": 0, "unfixed": 0, "unrated_fixable": 0}
+    for res in results:
+        src = (res.get("source") or {}).get("path", "?")
+        for pkg in res.get("packages") or []:
+            counts["vulnerable_packages"] += 1
+            info = pkg.get("package") or {}
+            name, ver = info.get("name", "?"), info.get("version", "?")
+            purl = str(info.get("purl", "")).split("@", 1)[0]
+            vulns = {v.get("id"): v for v in pkg.get("vulnerabilities") or []}
+            for g in pkg.get("groups") or []:
+                counts["groups"] += 1
+                ids = set(g.get("ids") or []) | set(g.get("aliases") or [])
+                fixed = sorted({f for i in g.get("ids") or [] for f in _fixed_versions(vulns.get(i, {}), name)})
+                ms = str(g.get("max_severity") or "").strip()
+                label = f"{'/'.join(g.get('ids') or ['?'])} in {name}@{ver} ({src})"
+                if not ms:
+                    if fixed:
+                        counts["unrated_fixable"] += 1
+                        warnings.append(f"{label}: no severity in OSV, fixed in {', '.join(fixed)}; not gated")
+                    continue
+                try:
+                    sev = float(ms)
+                except ValueError:
+                    blocking.append(f"{label}: unparseable max_severity {ms!r}, failing closed")
+                    continue
+                if sev < HIGH:
+                    continue
+                if not fixed:
+                    counts["unfixed"] += 1
+                    warnings.append(f"{label}: severity {sev}, no fixed version; reported, not gated")
+                    continue
+                if any(e.get("id") in ids and (not e.get("purls") or purl in e["purls"]) for e in ignores):
+                    counts["ignored"] += 1
+                    continue
+                counts["gated"] += 1
+                blocking.append(f"{label}: severity {sev}, fixed in {', '.join(fixed)}; fix it or add a reviewed, expiring entry to .trivyignore.yaml (and .grype.yaml)")
+    return blocking, warnings, counts
+
+
+def cmd_osvgate(a) -> int:
+    today = dt.datetime.now(dt.timezone.utc).date() if not a.today else dt.date.fromisoformat(a.today)
+    try:
+        doc = json.loads(Path(a.report).read_text())
+    except (OSError, ValueError) as e:
+        print(f"::error::osvgate: cannot read the osv-scanner report {a.report}: {e}")
+        return 1
+    ignores: list[dict] = []
+    ig = Path(a.trivy)
+    if ig.exists():
+        for e in (yaml.safe_load(ig.read_text()) or {}).get("vulnerabilities") or []:
+            d = ignorefiles._date(e.get("expired_at"))
+            if d is not None and d >= today and e.get("statement"):  # an expired or reasonless entry is not honoured
+                ignores.append(e)
+    blocking, warnings, counts = osv_gate(doc, ignores)
+    for w in warnings:
+        print(f"::warning::osvgate: {w}")
+    for b in blocking:
+        print(f"::error::osvgate: {b}")
+    print(f"osvgate: {a.report}: {counts}, {len(blocking)} blocking")
+    return 1 if blocking else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("digests"); p.add_argument("archive"); p.set_defaults(fn=cmd_digests)
     p = sp.add_parser("expiry"); p.add_argument("--trivy", default=".trivyignore.yaml"); p.add_argument("--grype", default=".grype.yaml"); p.add_argument("--today"); p.set_defaults(fn=cmd_expiry)
+    p = sp.add_parser("upstream"); p.add_argument("dockerfile"); p.set_defaults(fn=cmd_upstream)
+    p = sp.add_parser("osvgate"); p.add_argument("report"); p.add_argument("--trivy", default=".trivyignore.yaml"); p.add_argument("--today"); p.set_defaults(fn=cmd_osvgate)
     p = sp.add_parser("fscheck"); p.add_argument("archive"); p.add_argument("--hardening"); p.add_argument("--today"); p.set_defaults(fn=cmd_fscheck)
     p = sp.add_parser("buildcheck")
     for k in ("metadata", "archive", "platform", "bases", "syntax", "remote-adds", "final-diff-ids"):

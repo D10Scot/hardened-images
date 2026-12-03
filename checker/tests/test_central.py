@@ -130,6 +130,30 @@ class MutableTools(unittest.TestCase):
             self.assertTrue(any("not <image>:<tag>@sha256" in x for x in mutable_tool_problems([p])))
 
 
+# ---------------------------------------------------------------- regctl login flag
+# regctl spells it --pass-stdin; docker's --password-stdin is "unknown flag" (run 46395406830, publish job).
+def regctl_login_problems(files) -> list[str]:
+    out = []
+    for p in files:
+        for n, line in enumerate(Path(p).read_text().splitlines(), 1):
+            if re.search(r"\bregctl\s+registry\s+login\b", line) and "--pass-stdin" not in line.split():
+                out.append(f"{Path(p).name}:{n}: regctl registry login must read the token with --pass-stdin (regctl has no --password-stdin)")
+    return out
+
+
+class RegctlLogin(unittest.TestCase):
+    def test_every_regctl_login_uses_pass_stdin(self):
+        files = sorted(WF.glob("*.yml")) + sorted((ROOT / "workflows-src").glob("*.yml"))
+        self.assertTrue(any("regctl registry login" in f.read_text() for f in files), "no regctl login found: the check would be hollow")
+        self.assertEqual(regctl_login_problems(files), [])
+
+    def test_mutation_docker_spelling_is_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.yml"
+            p.write_text('run: printf %s "$T" | regctl registry login ghcr.io -u "$U" --password-stdin\n')
+            self.assertTrue(any("--pass-stdin" in x for x in regctl_login_problems([p])))
+
+
 # ---------------------------------------------------------------- Renovate coverage and bump simulation (B5)
 GH_DEFAULT = r"(^|/)(workflow-templates|\.(?:github|gitea|forgejo)/(?:workflows|actions))/.+\.ya?ml$"
 

@@ -512,7 +512,7 @@ jobs:
           REPO="ghcr.io/d10scot/$IMAGE"
           mkdir -p "$RUNNER_TEMP/regctl-home"
           regctl() { docker run --rm -i -v "$RUNNER_TEMP/regctl-home:/home/regctl" -v "$PWD/art:/art:ro" -e HOME=/home/regctl --user "$(id -u):$(id -g)" "$REGCTL_IMAGE" "$@"; }
-          printf '%s' "$GH_TOKEN" | regctl registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$GH_TOKEN" | regctl registry login ghcr.io -u "$GITHUB_ACTOR" --pass-stdin
           refs=(); subjects='[]'
           for row in $(jq -c '.[]' <<<"$MATRIX"); do
             plat=$(jq -r .platform <<<"$row"); arch=$(jq -r .arch <<<"$row")

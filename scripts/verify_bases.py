@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -38,6 +39,26 @@ class Gate(Exception):
     pass
 
 
+def _origin(u: str) -> tuple[str, str]:
+    p = urllib.parse.urlsplit(u)
+    return (p.scheme, p.netloc.lower())
+
+
+class _DropAuthOffOrigin(urllib.request.HTTPRedirectHandler):
+    """urllib forwards Authorization on every redirect. Registries redirect blob GETs to a signed CDN URL; the
+    registry token must not go there (it leaks, and a signed URL plus a second credential can be refused with 400).
+    curl and Go's net/http drop it on a change of origin; so does this."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(newurl) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_DropAuthOffOrigin)
+
+
 def http(url: str, token: str | None = None, basic: str | None = None, accept: str | None = None) -> bytes:
     req = urllib.request.Request(url)
     if accept:
@@ -47,10 +68,28 @@ def http(url: str, token: str | None = None, basic: str | None = None, accept: s
     elif token:
         req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with _OPENER.open(req, timeout=60) as r:
             return r.read()
     except urllib.error.HTTPError as e:
-        raise Gate(f"HTTP {e.code} for {url.split('?')[0]}") from None
+        # name the host that answered: after a redirect it is the CDN, not the registry (query stripped: it may be signed)
+        answered = urllib.parse.urlsplit(e.url or url).netloc
+        raise Gate(f"HTTP {e.code} for {url.split('?')[0]} (answered by {answered}, code {_error_code(e)})") from None
+
+
+def _error_code(e: urllib.error.HTTPError) -> str:
+    """Only the server's symbolic error code (registry JSON errors[0].code or storage XML <Code>), never the body:
+    some back ends echo the rejected header, i.e. the token."""
+    try:
+        body = e.read(4096).decode("utf-8", "replace")
+    except Exception:
+        return "?"
+    code = None
+    try:
+        code = ((json.loads(body).get("errors") or [{}])[0]).get("code")
+    except Exception:
+        m = re.search(r"<Code>([^<]{1,64})</Code>", body)
+        code = m.group(1) if m else None
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code) else "?"
 
 
 def sha256_hex(b: bytes) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -235,6 +236,78 @@ class VerifyBasesDigestCheck(unittest.TestCase):
     def test_attestation_manifest_bytes_not_matching_digest_are_rejected(self):
         with self.assertRaisesRegex(Exception, "attestation manifest .* served bytes hash to"):
             self._gate(False, True)
+
+
+class VerifyBasesRedirectAuth(unittest.TestCase):
+    """Registries 307 blob GETs to a signed CDN URL. urllib's default forwards Authorization there; the CDN may
+    answer 400 (seen intermittently on dhi.io, KD-019). The token must stay on the registry's origin only."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util, threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        spec = importlib.util.spec_from_file_location("vb_redir", ROOT / "scripts/verify_bases.py")
+        cls.vb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.vb)
+        cls.seen = {}
+
+        class CDN(BaseHTTPRequestHandler):
+            def do_GET(self):
+                cls.seen["cdn"] = self.headers.get("Authorization")
+                a = self.headers.get("Authorization")
+                code, body = (400, f"<Error><Code>InvalidArgument</Code><Message>bad {a}</Message></Error>".encode()) if a else (200, b"blob")
+                self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        cls.cdn = ThreadingHTTPServer(("127.0.0.1", 0), CDN)
+
+        class Reg(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v2/r/blobs/x":  # off-origin redirect, signed-URL style
+                    self.send_response(307); self.send_header("Location", f"http://127.0.0.1:{cls.cdn.server_port}/b?sig=1"); self.end_headers()
+                elif self.path == "/v2/r/same":  # same-origin redirect
+                    self.send_response(307); self.send_header("Location", "/v2/r/authed"); self.end_headers()
+                else:
+                    cls.seen["reg"] = self.headers.get("Authorization")
+                    ok = self.headers.get("Authorization") == "Bearer t"
+                    body = b"authed" if ok else b'{"errors":[{"code":"UNAUTHORIZED","message":"token wrong"}]}'
+                    self.send_response(200 if ok else 401); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        cls.reg = ThreadingHTTPServer(("127.0.0.1", 0), Reg)
+        for s in (cls.cdn, cls.reg):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.reg.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in (cls.cdn, cls.reg):
+            s.shutdown(); s.server_close()
+
+    def test_token_is_not_sent_to_an_off_origin_redirect(self):
+        self.assertEqual(self.vb.http(f"{self.base}/v2/r/blobs/x", "t"), b"blob", "Authorization was forwarded to the CDN origin")
+        self.assertIsNone(self.seen.get("cdn"))
+
+    def test_token_is_kept_on_a_same_origin_redirect(self):
+        self.assertEqual(self.vb.http(f"{self.base}/v2/r/same", "t"), b"authed", "Authorization was dropped on a same-origin redirect")
+
+    def test_error_names_the_host_that_answered(self):
+        with self.assertRaisesRegex(self.vb.Gate, rf"HTTP 401 for {re.escape(self.base)}/v2/r/authed \(answered by 127\.0\.0\.1:{self.reg.server_port}, code UNAUTHORIZED\)"):
+            self.vb.http(f"{self.base}/v2/r/authed", "wrong")
+
+    def test_storage_error_code_is_reported_but_the_echoed_token_is_not(self):
+        cdn = f"http://127.0.0.1:{self.cdn.server_port}/b?sig=1"
+        with self.assertRaises(self.vb.Gate) as cm:
+            self.vb.http(cdn, "s3cr3t-token")
+        msg = str(cm.exception)
+        self.assertIn("code InvalidArgument", msg, "the storage <Code> is not reported")
+        self.assertNotIn("s3cr3t-token", msg, "the error body (which echoes the token) leaked into the Gate message")
+        self.assertNotIn("sig=1", msg, "the signed query leaked into the Gate message")
 
 
 class VerifyBasesDiffIds(unittest.TestCase):

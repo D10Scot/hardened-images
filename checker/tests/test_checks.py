@@ -322,7 +322,7 @@ class VerifyBasesRedirectAuth(unittest.TestCase):
             self.vb.http(f"{self.base}/v2/r/blobs/gone", "t")
 
     def test_an_error_code_that_is_not_a_plain_symbol_is_not_printed(self):
-        tok = "eyJhbGciOiJSUzI1NiJ9." + "x" * 80  # a JWT-shaped value echoed as the <Code>
+        tok = "eyJhbGciOiJSUzI1NiJ9." + "x" * 80  # a JWT-shaped value echoed as the JSON errors[0].code
         with self.assertRaises(self.vb.Gate) as cm:
             self.vb.http(f"http://127.0.0.1:{self.cdn.server_port}/echo?c={tok}", None)
         self.assertNotIn(tok, str(cm.exception), "an over-long or non-symbolic <Code> was printed")

@@ -3,7 +3,7 @@
 Central supply-chain repository for the `D10Scot/<app>-hardened` container images.
 
 Status: draft v0.2. **No SLSA level is claimed yet.** The pipeline is designed for SLSA Build L3 but publish, sign and
-attest have not been observed (they only run from `main`; see [docs/known-defects.md](docs/known-defects.md) KD-003).
+attest only run from `main` and have been observed once, same-repo (see [docs/known-defects.md](docs/known-defects.md) KD-003).
 
 | Path | What |
 | --- | --- |

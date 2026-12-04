@@ -1,0 +1,186 @@
+name: fleet
+
+# Scheduled fleet conformance (STANDARD 11, 13; PLAN D3; docs/known-defects.md KD-008).
+# Runs checker C12 (settings and ruleset) on this repo and on every onboarded D10Scot/*-hardened repo, plus C03 online on the
+# image repos, and opens, updates or closes one `[fleet] <repo>` issue per repo here. Decision logic: scripts/fleet.py.
+# The checker needs to read repo admin settings, which GITHUB_TOKEN cannot do for other repos, so the reads use a GitHub App
+# installation token (Administration, Contents, Metadata: read-only) minted per job and scoped to the repo being judged.
+# Discovery lists the org's PUBLIC repos with the run's own token (an App token for discovery would have to span every installed
+# repo, which zizmor rightly flags); a private image repo would not be found. Missing App secrets FAIL the run with a named error; they never skip it. NOT YET EXERCISED: the App does not exist yet (KD-008).
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"  # Mondays 04:00 UTC, after the 03:00 rebuilds and before the 05:00 rescans
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fleet
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.d.outputs.matrix }}
+      targets: ${{ steps.d.outputs.targets }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Require the fleet GitHub App secrets
+        env:
+          APP_CLIENT_ID: ${{ secrets.FLEET_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$APP_CLIENT_ID" ] || missing="$missing FLEET_APP_CLIENT_ID"
+          [ -n "$APP_PRIVATE_KEY" ] || missing="$missing FLEET_APP_PRIVATE_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::fleet cannot run: repository secret(s) missing:$missing. Create the GitHub App and store them (see docs/known-defects.md KD-008)."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Discover onboarded image repos
+        id: d
+        env:
+          GH_TOKEN: ${{ github.token }}  # public org listing needs no App; the App token is minted only per target, scoped to it
+        run: python3 -I scripts/fleet.py discover
+
+  check:
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: central
+          persist-credentials: false
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        id: app
+        with:
+          client-id: ${{ secrets.FLEET_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          owner: D10Scot
+          repositories: ${{ matrix.repo }}
+          permission-administration: read
+          permission-contents: read
+          permission-metadata: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ matrix.slug }}
+          token: ${{ steps.app.outputs.token }}
+          path: target
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Python env (hash-locked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r central/checker/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Run the checker and keep this target's ids
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ matrix.repo }}
+          SLUG: ${{ matrix.slug }}
+          IDS: ${{ matrix.ids }}
+          ONLINE: ${{ matrix.online }}
+          REQUIRED_CHECKS: ${{ matrix.required_checks }}
+        run: |
+          set -euo pipefail
+          args=(--repo target --slug "$SLUG" --rulesets --format json)
+          if [ "$ONLINE" = true ]; then args+=(--online); fi
+          if [ -n "$REQUIRED_CHECKS" ]; then args+=(--required-checks "$REQUIRED_CHECKS"); fi
+          rc=0
+          python -I central/checker/check.py "${args[@]}" > raw.json || rc=$?
+          # 0 = conformant, 1 = findings; anything else is a crash and must not look like a verdict
+          if [ "$rc" -gt 1 ]; then echo "::error::checker crashed (exit $rc) on $SLUG"; exit 1; fi
+          python3 -I central/scripts/fleet.py filter --repo "$REPO" --slug "$SLUG" --ids "$IDS" --input raw.json --output "results/$REPO.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: fleet-${{ matrix.repo }}
+          path: results/${{ matrix.repo }}.json
+          retention-days: 7
+
+  report:
+    needs: [discover, check]
+    if: ${{ !cancelled() && needs.discover.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: fleet-*
+          merge-multiple: true
+          path: results
+      - name: List the open fleet issues
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            // pull requests appear in this list too; scripts/fleet.py filters them out
+            const open = await github.paginate(github.rest.issues.listForRepo, {owner, repo, state: 'open', labels: 'fleet', per_page: 100});
+            require('fs').writeFileSync('open-issues.json', JSON.stringify(open));
+      - name: Decide what to open, update or close
+        env:
+          TARGETS: ${{ needs.discover.outputs.targets }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          python3 -I scripts/fleet.py plan --results results --issues open-issues.json --targets "$TARGETS" --output plan.json
+      - name: Apply the plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            const plan = JSON.parse(require('fs').readFileSync('plan.json', 'utf8'));
+            const {owner, repo} = context.repo;
+            for (const a of plan.actions) {
+              if (a.op === 'create') {
+                await github.rest.issues.create({owner, repo, title: a.title, body: a.body, labels: ['fleet']});
+              } else if (a.op === 'update') {
+                await github.rest.issues.update({owner, repo, issue_number: a.number, body: a.body});
+              } else if (a.op === 'close') {
+                await github.rest.issues.createComment({owner, repo, issue_number: a.number, body: a.comment});
+                await github.rest.issues.update({owner, repo, issue_number: a.number, state: 'closed'});
+              } else {
+                core.setFailed(`unknown plan op ${a.op}`);
+              }
+            }
+            core.info(`${plan.actions.length} issue action(s) applied`);
+            if (plan.missing.length) core.setFailed(`no verdict for: ${plan.missing.join(', ')} (the check job failed or produced no result); their issues were left as they were`);
+
+  result:
+    if: always()
+    needs: [discover, check, report]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          [ "$(echo "$NEEDS" | jq -r '[.[]|select(.result!="success")]|length')" = 0 ] || { echo "::error::fleet failed"; exit 1; }

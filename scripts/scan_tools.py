@@ -176,8 +176,15 @@ def cmd_upstream(a) -> int:
     text = Path(a.dockerfile).read_text()
     raw = text.splitlines()
     df = hlib.parse_dockerfile(text)
+    # Exactly one default of each: a later stage redeclaring APP_COMMIT would make the build use a commit this scan never saw.
+    commits = [ins for ins in df.instrs if ins.op == "ARG" and ins.args.startswith("APP_COMMIT=")]
+    versions = [ins for ins in df.instrs if ins.op == "ARG" and ins.args.startswith("APP_VERSION=")]
+    annotations = [l for l in raw if _ANNOTATION.match(l.strip())]
+    if len(commits) != 1 or len(versions) != 1 or len(annotations) != 1:
+        print(f"::error::upstream: the Dockerfile must declare exactly one `ARG APP_COMMIT=` default (found {len(commits)}), one `ARG APP_VERSION=` (found {len(versions)}) and one renovate annotation (found {len(annotations)}); otherwise the scanned commit may not be the built one")
+        return 1
     commit = hlib.arg_default(df, "APP_COMMIT")
-    ln = next((ins.line for ins in df.instrs if ins.op == "ARG" and ins.args.startswith("APP_VERSION=")), None)
+    ln = versions[0].line
     prev = next((raw[j].strip() for j in range(ln - 2, -1, -1) if raw[j].strip()), "") if ln else ""
     m = _ANNOTATION.match(prev)
     if not m or m.group(1) != "github-tags" or not _REPO.fullmatch(m.group(2)):
@@ -201,10 +208,24 @@ def _fixed_versions(vuln: dict, name: str) -> list[str]:
     return out
 
 
-def osv_gate(doc: dict, ignores: list[dict]) -> tuple[list[str], list[str], dict]:
+def ghsa_severity(ghsa_id: str) -> str:
+    """GitHub's rating (LOW/MODERATE/HIGH/CRITICAL) of an advisory, from api.osv.dev `database_specific.severity` (sampled 2026-12-04)."""
+    if not re.fullmatch(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}", ghsa_id):
+        raise ValueError(f"not a GHSA id: {ghsa_id!r}")
+    import urllib.request
+
+    with urllib.request.urlopen(f"https://api.osv.dev/v1/vulns/{ghsa_id}", timeout=20) as r:  # noqa: S310 (fixed https host)
+        sev = (json.load(r).get("database_specific") or {}).get("severity")
+    if sev not in ("LOW", "MODERATE", "HIGH", "CRITICAL"):
+        raise ValueError(f"{ghsa_id} has no database_specific.severity in LOW/MODERATE/HIGH/CRITICAL (got {sev!r})")
+    return sev
+
+
+def osv_gate(doc: dict, ignores: list[dict], lookup=ghsa_severity) -> tuple[list[str], list[str], dict]:
     """The section 7 gate applied to `osv-scanner --format json`: a finding with CVSS >= 7.0 and a fixed version fails unless
     an unexpired ignore entry (`.trivyignore.yaml`, the one record of reason and expiry) names one of its ids.
-    Returns (blocking, warnings, counts). Unrated findings (OSV carries no severity for many GO- ids) are warned, not gated."""
+    A fixable group OSV has no score for is rated through its GHSA alias (`lookup`, injectable); a failed lookup fails closed,
+    and a group with no GHSA alias is warned. Returns (blocking, warnings, counts)."""
     results = doc.get("results") if isinstance(doc, dict) else None
     if not isinstance(results, list):
         return ["osv-scanner output has no `results` list; cannot tell what was scanned, failing closed"], [], {}
@@ -225,17 +246,32 @@ def osv_gate(doc: dict, ignores: list[dict]) -> tuple[list[str], list[str], dict
                 fixed = sorted({f for i in g.get("ids") or [] for f in _fixed_versions(vulns.get(i, {}), name)})
                 ms = str(g.get("max_severity") or "").strip()
                 label = f"{'/'.join(g.get('ids') or ['?'])} in {name}@{ver} ({src})"
+                ghsa_high = False
                 if not ms:
-                    if fixed:
-                        counts["unrated_fixable"] += 1
-                        warnings.append(f"{label}: no severity in OSV, fixed in {', '.join(fixed)}; not gated")
-                    continue
-                try:
-                    sev = float(ms)
-                except ValueError:
-                    blocking.append(f"{label}: unparseable max_severity {ms!r}, failing closed")
-                    continue
-                if sev < HIGH:
+                    if not fixed:
+                        continue
+                    counts["unrated_fixable"] += 1
+                    ghsa = sorted(i for i in ids if i.startswith("GHSA-"))
+                    if not ghsa:
+                        warnings.append(f"{label}: no severity in OSV and no GHSA alias to rate it, fixed in {', '.join(fixed)}; not gated")
+                        continue
+                    try:
+                        rating = lookup(ghsa[0])
+                    except Exception as e:  # network, HTTP or shape: a finding we cannot rate is not a pass
+                        blocking.append(f"{label}: no severity in OSV and the severity lookup of {ghsa[0]} failed ({type(e).__name__}: {e}); failing closed")
+                        continue
+                    if rating not in ("HIGH", "CRITICAL"):
+                        warnings.append(f"{label}: no severity in OSV, {ghsa[0]} rated {rating}, fixed in {', '.join(fixed)}; not gated")
+                        continue
+                    ghsa_high, sev = True, 9.0 if rating == "CRITICAL" else HIGH
+                    label += f" [rated {rating} via {ghsa[0]}]"
+                else:
+                    try:
+                        sev = float(ms)
+                    except ValueError:
+                        blocking.append(f"{label}: unparseable max_severity {ms!r}, failing closed")
+                        continue
+                if sev < HIGH and not ghsa_high:
                     continue
                 if not fixed:
                     counts["unfixed"] += 1

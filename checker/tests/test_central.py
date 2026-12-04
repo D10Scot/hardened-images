@@ -664,10 +664,6 @@ class SmokeAssert(unittest.TestCase):
         self.assertTrue(any("no-new-privileges" in e for e in load_script("smoke").assert_info(self.H, i)))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ---------------------------------------------------------------- OSV-Scanner on lockfiles (KD-006)
 def osv_doc(max_severity="9.1", fixed="0.31.0", ids=("GO-2024-3321", "GHSA-v778-237x-gjrc"), name="golang.org/x/crypto"):
     """Trimmed from a real `osv-scanner scan source --format json` report (v2.7.1, sampled 2026-12-03)."""
@@ -682,8 +678,12 @@ def osv_doc(max_severity="9.1", fixed="0.31.0", ids=("GO-2024-3321", "GHSA-v778-
 class OsvGate(unittest.TestCase):
     st = load_script("scan_tools")
 
+    @staticmethod
+    def no_network(gid):
+        raise AssertionError(f"unexpected severity lookup of {gid}")
+
     def gate(self, doc, ignores=()):
-        return self.st.osv_gate(doc, list(ignores))
+        return self.st.osv_gate(doc, list(ignores), self.no_network)
 
     def test_fixable_critical_fails_and_the_message_names_id_package_and_fix(self):
         blocking, _, counts = self.gate(osv_doc())
@@ -702,10 +702,10 @@ class OsvGate(unittest.TestCase):
         self.assertTrue(any("no fixed version" in w for w in warnings), warnings)
         self.assertEqual(counts["unfixed"], 1)
 
-    def test_unrated_fixable_is_warned_not_gated(self):
-        blocking, warnings, counts = self.gate(osv_doc(""))
+    def test_unrated_fixable_is_rated_through_its_ghsa_alias(self):
+        blocking, warnings, counts = self.st.osv_gate(osv_doc(""), [], lambda gid: "MODERATE")
         self.assertEqual(blocking, [])
-        self.assertTrue(any("no severity in OSV" in w and "0.31.0" in w for w in warnings), warnings)
+        self.assertTrue(any("rated MODERATE" in w and "0.31.0" in w for w in warnings), warnings)
         self.assertEqual(counts["unrated_fixable"], 1)
 
     def test_ignore_entry_by_alias_waives_and_purl_scope_is_honoured(self):
@@ -788,3 +788,144 @@ class OsvGate(unittest.TestCase):
         for fn in ("build-image.yml", "publish-image.yml"):
             m = re.search(r"^  OSV_SCANNER_IMAGE: (ghcr\.io/google/osv-scanner:v[0-9.]+@sha256:[0-9a-f]{64})$", (WF / fn).read_text(), re.M)
             self.assertTrue(m, f"{fn}: OSV_SCANNER_IMAGE must be ghcr.io/google/osv-scanner:<tag>@sha256:<digest>")
+
+    # ---- GHSA rating of OSV-unrated findings (owner decision 2026-12-04)
+    def lookup_stub(self, table):
+        calls = []
+
+        def f(gid):
+            calls.append(gid)
+            v = table[gid]
+            if isinstance(v, Exception):
+                raise v
+            return v
+
+        f.calls = calls
+        return f
+
+    def unrated(self, **kw):
+        return osv_doc("", ids=("GO-2026-0001", "GHSA-aaaa-bbbb-cccc"), **kw)
+
+    def test_unrated_with_ghsa_high_or_critical_blocks_and_names_the_rating(self):
+        for rating in ("HIGH", "CRITICAL"):
+            stub = self.lookup_stub({"GHSA-aaaa-bbbb-cccc": rating})
+            blocking, _, _ = self.st.osv_gate(self.unrated(), [], stub)
+            self.assertEqual(len(blocking), 1, (rating, blocking))
+            self.assertIn(f"rated {rating} via GHSA-aaaa-bbbb-cccc", blocking[0])
+            self.assertEqual(stub.calls, ["GHSA-aaaa-bbbb-cccc"])
+
+    def test_unrated_with_ghsa_moderate_or_low_only_warns(self):
+        for rating in ("MODERATE", "LOW"):
+            blocking, warnings, _ = self.st.osv_gate(self.unrated(), [], self.lookup_stub({"GHSA-aaaa-bbbb-cccc": rating}))
+            self.assertEqual(blocking, [])
+            self.assertTrue(any(f"rated {rating}" in w for w in warnings), warnings)
+
+    def test_unrated_without_ghsa_alias_warns_and_does_not_look_up(self):
+        stub = self.lookup_stub({})
+        blocking, warnings, _ = self.st.osv_gate(osv_doc("", ids=("GO-2026-0001",)), [], stub)
+        self.assertEqual(blocking, [])
+        self.assertTrue(any("no GHSA alias" in w for w in warnings), warnings)
+        self.assertEqual(stub.calls, [])
+
+    def test_lookup_error_on_a_fixable_unrated_finding_fails_closed_and_names_it(self):
+        blocking, _, _ = self.st.osv_gate(self.unrated(), [], self.lookup_stub({"GHSA-aaaa-bbbb-cccc": OSError("HTTP 503")}))
+        self.assertEqual(len(blocking), 1)
+        for want in ("GO-2026-0001", "lookup of GHSA-aaaa-bbbb-cccc failed", "OSError: HTTP 503", "failing closed"):
+            self.assertIn(want, blocking[0])
+
+    def test_unfixed_unrated_is_not_looked_up(self):
+        stub = self.lookup_stub({})
+        self.assertEqual(self.st.osv_gate(self.unrated(fixed=None), [], stub)[0], [])
+        self.assertEqual(stub.calls, [])
+
+    def test_ghsa_high_is_waived_by_an_unexpired_entry(self):
+        e = {"id": "GHSA-aaaa-bbbb-cccc", "statement": "x", "expired_at": "2027-01-01"}
+        blocking, _, counts = self.st.osv_gate(self.unrated(), [e], self.lookup_stub({"GHSA-aaaa-bbbb-cccc": "HIGH"}))
+        self.assertEqual((blocking, counts["ignored"]), ([], 1))
+
+    def test_ghsa_severity_rejects_a_malformed_id_before_any_request(self):
+        with self.assertRaises(ValueError):
+            self.st.ghsa_severity("GHSA-../../x")
+
+    def test_fixed_versions_ignore_other_packages_ranges(self):
+        v = {"affected": [{"package": {"name": "other/pkg"}, "ranges": [{"events": [{"fixed": "9.9.9"}]}]}]}
+        self.assertEqual(self.st._fixed_versions(v, "golang.org/x/crypto"), [])
+        v["affected"].append({"package": {"name": "golang.org/x/crypto"}, "ranges": [{"events": [{"fixed": "1.2.3"}]}]})
+        self.assertEqual(self.st._fixed_versions(v, "golang.org/x/crypto"), ["1.2.3"])
+
+    def test_osv_doc_whose_only_fix_is_for_another_package_is_unfixed(self):
+        doc = osv_doc("9.8")
+        doc["results"][0]["packages"][0]["vulnerabilities"][0]["affected"][0]["package"]["name"] = "other/pkg"
+        doc["results"][0]["packages"][0]["vulnerabilities"][1]["affected"][0]["package"]["name"] = "other/pkg"
+        blocking, warnings, counts = self.gate(doc)
+        self.assertEqual((blocking, counts["unfixed"]), ([], 1))
+
+    # ---- upstream: exactly one APP_COMMIT
+    def test_upstream_rejects_a_second_app_commit_or_annotation(self):
+        c1, c2 = "1" * 40, "2" * 40
+        ann = "# renovate: datasource=github-tags depName=a/b\n"
+        ok = f"{ann}ARG APP_VERSION=v1\nARG APP_COMMIT={c1}\nFROM x\n"
+        self.assertEqual(self.upstream(ok).returncode, 0)
+        r = self.upstream(ok + f"FROM y\nARG APP_COMMIT={c2}\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exactly one `ARG APP_COMMIT=`", r.stdout)
+        self.assertEqual(self.upstream(ok + f"{ann}ARG APP_VERSION=v2\n").returncode, 1)
+
+    # ---- the run block, executed under the runner's `bash -e` with a stub docker
+    def run_gate_block(self, docker_script: str, mode="S", ignore_in_tree=False):
+        job = yaml.safe_load((WF / "build-image.yml").read_text())["jobs"]["scan"]
+        step = next(s for s in job["steps"] if s.get("name", "").startswith("OSV-Scanner gate"))
+        env_image = yaml.safe_load((WF / "build-image.yml").read_text())["env"]["OSV_SCANNER_IMAGE"]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "bin").mkdir()
+            (d / "bin/python").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')  # a wrapper, not a symlink: the venv must keep its site-packages
+            (d / "bin/python").chmod(0o755)
+            (d / "bin/docker").write_text("#!/bin/bash\n" + docker_script)
+            (d / "bin/docker").chmod(0o755)
+            (d / "central").symlink_to(ROOT)
+            (d / "src").mkdir()
+            (d / "src/.trivyignore.yaml").write_text("vulnerabilities: []\n")
+            (d / "upstream").mkdir()
+            (d / "tmp").mkdir()
+            (d / "run.sh").write_text(step["run"])
+            # allowlisted environment (AGENTS.md): constructed PATH holding only the stubs; bash by absolute path
+            env = {"PATH": str(d / "bin"), "HOME": str(d), "TMPDIR": str(d / "tmp"), "LANG": "C.UTF-8", "RUNNER_TEMP": str(d / "tmp"), "MODE": mode, "CONTEXT": ".", "OSV_SCANNER_IMAGE": env_image, "DOCKER_LOG": str(d / "docker.log")}
+            probe = subprocess.run(["/bin/bash", "-c", "command -v docker; command -v python"], env=env, capture_output=True, text=True, cwd=d)
+            self.assertEqual(probe.stdout.split(), [str(d / "bin/docker"), str(d / "bin/python")], "the stubs must be what resolves, never the real tools")
+            r = subprocess.run(["/bin/bash", "-e", str(d / "run.sh")], env=env, capture_output=True, text=True, cwd=d)
+            log = (d / "docker.log").read_text() if (d / "docker.log").exists() else ""
+            return r, log
+
+    STUB_FINDINGS_EXIT1 = 'echo "$@" >> "$DOCKER_LOG"\necho \'' + json.dumps(osv_doc()) + '\'\nexit 1\n'
+    STUB_CLEAN_EXIT0 = 'echo "$@" >> "$DOCKER_LOG"\necho \'{"results": []}\'\nexit 0\n'
+
+    def test_run_block_under_bash_e_runs_the_gate_when_osv_scanner_exits_1(self):
+        r, log = self.run_gate_block(self.STUB_FINDINGS_EXIT1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("::error::osvgate: GO-2024-3321", r.stdout, "osv-scanner's normal exit 1 must reach osvgate, not abort the step under -e")
+        self.assertEqual(r.stdout.count("osvgate: osv-"), 2, "both the upstream and the context report must be gated")
+        self.assertEqual(len(log.strip().splitlines()), 2)
+
+    def test_run_block_passes_on_clean_reports_and_fails_on_exit_128_for_upstream(self):
+        r, _ = self.run_gate_block(self.STUB_CLEAN_EXIT0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r, _ = self.run_gate_block('echo "$@" >> "$DOCKER_LOG"\nexit 128\n')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exited 128 on the upstream source", r.stdout)
+
+    def test_run_block_always_pins_an_external_empty_config_and_no_ignore(self):
+        r, log = self.run_gate_block(self.STUB_CLEAN_EXIT0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for line in log.strip().splitlines():
+            self.assertIn("--config /osv-empty.toml", line)
+            self.assertIn("--no-ignore", line)
+            m = re.search(r"-v (\S+/osv-empty\.toml):/osv-empty\.toml:ro", line)
+            self.assertTrue(m, line)
+            self.assertNotIn("/upstream", m.group(1))
+            self.assertNotIn("/src", m.group(1), "the config must come from outside the scanned trees")
+        self.assertEqual(len(log.strip().splitlines()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

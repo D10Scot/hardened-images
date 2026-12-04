@@ -285,11 +285,16 @@ Neither workflow ever holds `id-token` or `packages: write`.
   where the tool supports it.
 - OSV-Scanner runs on those lockfiles in `scan` (pinned container) with the same
   gate as section 7. The lockfiles live inside the build stage, so `scan` fetches the
-  upstream repository at `APP_COMMIT` (the commit the build stage already asserts) and
-  scans that tree, plus the image repo's own context directory for any lockfile
-  committed under this section. It reports CVSS >= 7.0 findings with a fixed version
-  as failures, waived only by an unexpired `.trivyignore.yaml` entry (7.1). Findings
-  OSV carries no severity for are warned, not gated. A Mode S upstream with no
+  upstream repository at `APP_COMMIT` and scans that tree, plus the image repo's own
+  context directory for any lockfile committed under this section. The Dockerfile
+  **MUST** declare exactly one `ARG APP_COMMIT=` default and one renovate annotation
+  (the scan reads them and fails closed otherwise). The scan ignores any
+  `osv-scanner.toml` in the scanned trees (an empty config from outside them is
+  forced) and `.gitignore` files, so only `.trivyignore.yaml` (7.1) can waive a
+  finding. A CVSS >= 7.0 finding with a fixed version is a failure. A fixable finding
+  OSV has no score for is rated by its GHSA alias (GitHub's severity, read from
+  `api.osv.dev`): HIGH or CRITICAL fails, lower ratings and findings with no GHSA
+  alias are warned, and a failed lookup fails the job. A Mode S upstream with no
   lockfile found fails the job.
 
 ### 6.3 DHI attestation gate (`verify-bases`)

@@ -383,21 +383,33 @@ jobs:
           CONTEXT: ${{ inputs.context }}
         run: |
           set -uo pipefail
-          # osv-scanner exits 0 (clean) or 1 (findings, judged by osvgate); 128 means no lockfile found.
+          # The runner's shell is `bash -e`, and osv-scanner exits 1 on ordinary findings (0 clean, 128 no lockfile found),
+          # so every invocation is guarded with `|| rc=$?`; osvgate, not the exit code, judges the findings.
+          # --config points at an empty file outside the scanned tree: an osv-scanner.toml inside it would otherwise be
+          # auto-loaded and could suppress findings without a reviewed .trivyignore.yaml entry. --no-ignore: an in-tree
+          # .gitignore must not hide a tracked lockfile.
+          : > "$RUNNER_TEMP/osv-empty.toml"
           osv() { # <dir> <report> [extra flags]
             local dir=$1 out=$2; shift 2
-            docker run --rm -v "$PWD/$dir:/src:ro" "$OSV_SCANNER_IMAGE" scan source --format json --no-call-analysis --all-vulns "$@" -r /src > "$out"
+            docker run --rm -v "$PWD/$dir:/src:ro" -v "$RUNNER_TEMP/osv-empty.toml:/osv-empty.toml:ro" "$OSV_SCANNER_IMAGE" scan source \
+              --format json --no-call-analysis --all-vulns --no-ignore --config /osv-empty.toml "$@" -r /src > "$out"
           }
           fail=0
           if [ "$MODE" = S ]; then
             # No --allow-no-lockfiles: an upstream with no lockfile found is a failure (STANDARD 6.2 commits one if upstream has none).
-            osv upstream osv-upstream.json; rc=$?
-            if [ "$rc" -gt 1 ]; then echo "::error::osv-scanner exited $rc on the upstream source (128 = no lockfile found)"; fail=1; fi
-            [ "$rc" -le 1 ] && { python -I central/scripts/scan_tools.py osvgate osv-upstream.json --trivy "src/$CONTEXT/.trivyignore.yaml" || fail=1; }
+            rc=0; osv upstream osv-upstream.json || rc=$?
+            if [ "$rc" -gt 1 ]; then
+              echo "::error::osv-scanner exited $rc on the upstream source (128 = no lockfile found)"; fail=1
+            else
+              python -I central/scripts/scan_tools.py osvgate osv-upstream.json --trivy "src/$CONTEXT/.trivyignore.yaml" || fail=1
+            fi
           fi
-          osv "src/$CONTEXT" osv-context.json --allow-no-lockfiles; rc=$?
-          if [ "$rc" -gt 1 ]; then echo "::error::osv-scanner exited $rc on the image repo's own lockfiles"; fail=1; fi
-          [ "$rc" -le 1 ] && { python -I central/scripts/scan_tools.py osvgate osv-context.json --trivy "src/$CONTEXT/.trivyignore.yaml" || fail=1; }
+          rc=0; osv "src/$CONTEXT" osv-context.json --allow-no-lockfiles || rc=$?
+          if [ "$rc" -gt 1 ]; then
+            echo "::error::osv-scanner exited $rc on the image repo's own lockfiles"; fail=1
+          else
+            python -I central/scripts/scan_tools.py osvgate osv-context.json --trivy "src/$CONTEXT/.trivyignore.yaml" || fail=1
+          fi
           exit "$fail"
       - name: Reporting pass, all severities, SARIF (non-gating)
         if: always()

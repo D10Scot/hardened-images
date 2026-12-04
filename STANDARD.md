@@ -232,7 +232,7 @@ on, with a plain output format so findings fail the job), gitleaks over full his
 and the conformance checker (section 13). Each tool runs as a digest-pinned container
 (never a tool fetched or built at run time from a mutable tag, so `zizmor-action` and `rhysd/actionlint` are not used). It has a `result` aggregate job.
 
-`rescan-image.yml` takes the input `image` and no secrets (it pulls only our own published image with `GITHUB_TOKEN`). Its jobs are:
+`rescan-image.yml` takes the input `image`, an optional input `context` (default `.`, the directory holding `.trivyignore.yaml` and `.grype.yaml`; image repos use the template, which does not pass it, enforced by C05) and no secrets (it pulls only our own published image with `GITHUB_TOKEN`). Its jobs are:
 
 - `scan`, with `contents: read` and `packages: read`. It resolves the current digest of
   every published rolling tag and first verifies our own signature on it (as a

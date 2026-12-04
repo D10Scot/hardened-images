@@ -40,7 +40,7 @@
       "minimumReleaseAge": null
     },
     {
-      "description": "Base image digest bumps automerge after the age wait and green required checks",
+      "description": "Base image digest bumps automerge after green required checks (and after the 7-day age wait, except dhi.io)",
       "matchDatasources": ["docker"],
       "matchUpdateTypes": ["digest", "pinDigest"],
       "automerge": true

@@ -652,6 +652,15 @@ class RescanIdentity(unittest.TestCase):
         for bad in (RESCAN_SAN + "refs/heads/main", RESCAN_SAN + SHA40[:39], RESCAN_SAN + SHA40 + "0", RESCAN_SAN + "G" * 40):
             self.assertIsNone(rx.search(bad), bad)
 
+    def test_cosign_still_pins_the_workflow_repository_and_ref(self):
+        self.assertIn('--certificate-github-workflow-repository "$REPOSITORY"', self.text)
+        self.assertIn("--certificate-github-workflow-ref refs/heads/main", self.text)
+
+    def test_context_guard_rejects_absolute_dotdot_and_empty(self):
+        m = re.search(r'case "\$CONTEXT" in ([^)]*)\) echo "::error::[^"]*"; exit 1;; esac', self.text)
+        self.assertIsNotNone(m, 'the case "$CONTEXT" guard is missing or changed')
+        self.assertEqual(m.group(1), '/*|*..*|""')
+
     def test_selector_is_not_a_caller_input(self):
         doc = yaml.safe_load(self.text)
         self.assertEqual(list(doc[True]["workflow_call"]["inputs"]), ["image", "context"])
@@ -750,12 +759,15 @@ class RenovatePresetDhiAge(unittest.TestCase):
         return out
 
     def test_only_dhi_io_is_exempt_from_the_age_wait(self):
+        # Exact strings, not fnmatch semantics (fnmatch's `*` crosses `/`, minimatch's `**` is what Renovate uses).
+        # Evidence that the match target is right: a real Renovate run (`--platform=local --dry-run=extract`, reviewer of PR #12)
+        # extracted a dhi.io base with depName/packageName `dhi.io/static`, which `dhi.io/**` matches.
         self.assertEqual(self.problems(self.cfg), [])
-        import fnmatch
-        pat = self.cfg["packageRules"][[r.get("matchPackageNames") for r in self.cfg["packageRules"]].index(["dhi.io/**"])]["matchPackageNames"][0]
-        self.assertTrue(fnmatch.fnmatchcase("dhi.io/python", pat))
-        self.assertFalse(fnmatch.fnmatchcase("docker.io/library/python", pat))
-        self.assertFalse(fnmatch.fnmatchcase("ghcr.io/d10scot/dhi.io/x", pat))
+        rules = [r for r in self.cfg["packageRules"] if "minimumReleaseAge" in r]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["matchPackageNames"], ["dhi.io/**"])
+        self.assertIsNone(rules[0]["minimumReleaseAge"])
+        self.assertIn("minimumReleaseAge", rules[0])
 
     def test_mutation_rule_removed_is_flagged(self):
         cfg = json.loads(json.dumps(self.cfg))

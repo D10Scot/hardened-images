@@ -48,8 +48,14 @@ class Checker:
         self._h: dict | None = None
         self._df: hlib.Dockerfile | None = None
 
-    def add(self, cid: str, file: str, line: int, msg: str) -> None:
-        self.findings.append({"id": cid, "file": file, "line": line, "message": msg})
+    def add(self, cid: str, file: str, line: int, msg: str, kind: str | None = None) -> None:
+        f = {"id": cid, "file": file, "line": line, "message": msg}
+        if kind:
+            f["kind"] = kind  # only "unverifiable": the token cannot see the field, so this is not drift and not a pass
+        self.findings.append(f)
+
+    def unverifiable(self, cid: str, msg: str) -> None:
+        self.add(cid, "-", 0, f"unverifiable: {msg}", kind="unverifiable")
 
     def read(self, rel: str) -> str | None:
         p = self.root / rel
@@ -390,8 +396,14 @@ class Checker:
         if repo.get("__error"):
             self.add("C12", "-", 0, f"cannot read repo {slug}: {repo['__error']}")
             return
-        if not repo.get("allow_auto_merge"):
+        # GitHub returns the merge settings only to a token with contents:write; a read-only token gets the keys absent.
+        # Absent means "cannot see", never "off".
+        if "allow_auto_merge" not in repo:
+            self.unverifiable("C12", "auto-merge setting not visible to this token (the API returns it only with write access)")
+        elif not repo["allow_auto_merge"]:
             self.add("C12", "-", 0, "repository auto-merge is off")
+        if "allow_merge_commit" not in repo or "allow_rebase_merge" not in repo:
+            self.unverifiable("C12", "merge-method settings (merge commit, rebase) not visible to this token (the API returns them only with write access)")
         if repo.get("allow_merge_commit") or repo.get("allow_rebase_merge"):
             self.add("C12", "-", 0, "merge commits or rebase merges are allowed; squash only is required")
         wp = api(f"repos/{slug}/actions/permissions/workflow", token)
@@ -406,8 +418,9 @@ class Checker:
         if not full:
             self.add("C12", "-", 0, "no active branch ruleset")
             return
-        got, rules_seen, strict, bypass = {}, set(), False, False
+        got, rules_seen, strict, bypass, bypass_hidden = {}, set(), False, False, False
         for r in full:
+            bypass_hidden = bypass_hidden or "bypass_actors" not in r
             bypass = bypass or bool(r.get("bypass_actors"))
             for rule in r.get("rules", []):
                 rules_seen.add(rule["type"])
@@ -418,6 +431,8 @@ class Checker:
                         got[c["context"]] = c.get("integration_id")
         if bypass:
             self.add("C12", "-", 0, "ruleset has bypass actors")
+        elif bypass_hidden:
+            self.unverifiable("C12", "ruleset bypass actors not visible to this token (the API returns them only with write access to the ruleset)")
         for need in sorted(required):
             if need not in got:
                 self.add("C12", "-", 0, f"required status check {need!r} missing from the ruleset")
@@ -432,6 +447,10 @@ class Checker:
     def run_offline(self) -> None:
         for fn in (self.c01, self.c02, self.c03, self.c04, self.c05, self.c06, self.c07, self.c08, self.c09, self.c10, self.c11):
             fn()
+
+
+def drift(findings: list[dict]) -> int:
+    return sum(1 for f in findings if f.get("kind") != "unverifiable")
 
 
 def _age_ok(v: str) -> bool:
@@ -486,9 +505,9 @@ def main() -> int:
         for f in c.findings:
             print(f"{f['id']} {f['file']}:{f['line']} {f['message']}")
             if os.environ.get("GITHUB_ACTIONS"):
-                print(f"::error file={f['file']}::{f['id']} {f['message']}")
-        print(f"checker: {len(c.findings)} finding(s)")
-    return 1 if c.findings else 0
+                print(f"::{'notice' if f.get('kind') else 'error'} file={f['file']}::{f['id']} {f['message']}")
+        print(f"checker: {drift(c.findings)} finding(s), {len(c.findings) - drift(c.findings)} unverifiable")
+    return 1 if drift(c.findings) else 0
 
 
 if __name__ == "__main__":

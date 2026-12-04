@@ -19,6 +19,9 @@ spec = importlib.util.spec_from_file_location("fleet", ROOT / "scripts" / "fleet
 fleet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fleet)
 
+sys.path.insert(0, str(ROOT / "checker"))
+import check  # noqa: E402
+
 IMAGES = ["audiobookshelf", "sonarr", "radarr", "traefik"]
 
 
@@ -65,6 +68,74 @@ class SelectTargets(unittest.TestCase):
         s = fleet.select_targets(self.repos, set())
         self.assertEqual(len(s["include"]), 1)
         self.assertEqual(s["not_onboarded"], ["audiobookshelf-hardened", "radarr-hardened", "sonarr-hardened"])
+
+
+GOOD_REPO = {"allow_auto_merge": True, "allow_merge_commit": False, "allow_rebase_merge": False}
+GOOD_RULESET = {"enforcement": "active", "target": "branch", "bypass_actors": [], "rules": [
+    {"type": "required_status_checks", "parameters": {"strict_required_status_checks_policy": True, "required_status_checks": [{"context": "ci / result", "integration_id": 15368}]}},
+    {"type": "pull_request"}, {"type": "non_fast_forward"}, {"type": "deletion"}, {"type": "required_linear_history"}]}
+
+
+def run_c12(repo, ruleset):
+    def fake(path, token):
+        if path.endswith("/actions/permissions/workflow"):
+            return {"default_workflow_permissions": "read"}
+        if path.endswith("/rulesets"):
+            return [{"id": 1, "target": "branch"}]
+        if "/rulesets/" in path:
+            return ruleset
+        return repo
+    orig, c = check.api, check.Checker(ROOT, "D10Scot/x", check.dt.date(2026, 12, 4))
+    check.api = fake
+    try:
+        c.c12("t", {"ci / result"})
+    finally:
+        check.api = orig
+    return c.findings
+
+
+def without(d, *keys):
+    return {k: v for k, v in d.items() if k not in keys}
+
+
+class C12Visibility(unittest.TestCase):
+    """A read-only App token gets the merge settings and bypass_actors keys ABSENT: that is not drift and not a pass."""
+
+    def test_full_visibility_and_good_settings_is_clean(self):
+        self.assertEqual(run_c12(GOOD_REPO, GOOD_RULESET), [])
+
+    def test_absent_keys_are_unverifiable_never_drift(self):
+        f = run_c12(without(GOOD_REPO, "allow_auto_merge", "allow_merge_commit", "allow_rebase_merge"), without(GOOD_RULESET, "bypass_actors"))
+        self.assertEqual(len(f), 3, f)
+        self.assertTrue(all(x.get("kind") == "unverifiable" and x["message"].startswith("unverifiable:") for x in f), f)
+        self.assertEqual(check.drift(f), 0)
+
+    def test_present_and_bad_values_are_still_drift(self):
+        bad = {"allow_auto_merge": False, "allow_merge_commit": True, "allow_rebase_merge": False}
+        f = run_c12(bad, {**GOOD_RULESET, "bypass_actors": [{"actor_id": 5}]})
+        self.assertEqual({x["message"] for x in f}, {"repository auto-merge is off", "merge commits or rebase merges are allowed; squash only is required", "ruleset has bypass actors"})
+        self.assertTrue(all("kind" not in x for x in f))
+
+    def test_one_hidden_and_one_bad_field_reports_both_kinds(self):
+        f = run_c12({"allow_auto_merge": False}, without(GOOD_RULESET, "bypass_actors"))
+        self.assertEqual(check.drift(f), 1)
+        self.assertEqual(len(f) - check.drift(f), 2)
+
+
+class SplitFindings(unittest.TestCase):
+    def test_unverifiable_is_split_from_drift_and_alone_opens_no_issue(self):
+        raw = [F12, {"id": "C12", "file": "-", "line": 0, "message": "unverifiable: x", "kind": "unverifiable"}]
+        drift, unver = fleet.split_findings(raw, {"C12"})
+        self.assertEqual((len(drift), len(unver)), (1, 1))
+        only = fleet.plan([{**result("sonarr-hardened", []), "unverifiable": unver}], ["sonarr-hardened"], [])
+        self.assertEqual(only["actions"], [])
+
+    def test_unverifiable_listed_in_body_and_summary_but_not_in_the_table(self):
+        u = [{"id": "C12", "file": "-", "line": 0, "message": "unverifiable: bypass hidden", "kind": "unverifiable"}]
+        b = fleet.issue_body("D10Scot/x", ["C12"], [F12], u)
+        self.assertIn("Not verifiable", b)
+        self.assertEqual(b.count("| C12 |"), 1)
+        self.assertIn("bypass hidden", fleet.summary_text([{**result("x", []), "unverifiable": u}]))
 
 
 class HasMarker(unittest.TestCase):
@@ -235,6 +306,9 @@ class FleetWorkflow(unittest.TestCase):
         d = copy.deepcopy(self.doc)
         fn(d)
         return fleet_problems(d, self.text)
+
+    def test_result_gate_needs_every_job(self):
+        self.assertEqual(set(self.doc["jobs"]["result"]["needs"]), {"discover", "check", "report"})
 
     def test_workflow_is_clean(self):
         self.assertEqual(fleet_problems(self.doc, self.text), [])

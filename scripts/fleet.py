@@ -46,6 +46,12 @@ def select_targets(repos: list[dict], onboarded: set[str]) -> dict:
     return {"include": matrix, "not_onboarded": [r["name"] for r in cand if r["full_name"] not in onboarded]}
 
 
+def split_findings(findings: list[dict], ids: set[str]) -> tuple[list[dict], list[dict]]:
+    """(drift, unverifiable). An unverifiable item is a field the token cannot see (checker kind "unverifiable"): informational, never drift."""
+    mine = [f for f in findings if f.get("id") in ids]
+    return filter_findings([f for f in mine if f.get("kind") != "unverifiable"], ids), filter_findings([f for f in mine if f.get("kind") == "unverifiable"], ids)
+
+
 def filter_findings(findings: list[dict], ids: set[str]) -> list[dict]:
     return sorted((f for f in findings if f.get("id") in ids), key=lambda f: (f["id"], str(f.get("file")), int(f.get("line") or 0), f.get("message", "")))
 
@@ -59,15 +65,24 @@ def _cell(s) -> str:
     return str(s).replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
-def issue_body(slug: str, ids: list[str], findings: list[dict]) -> str:
-    rows = "\n".join(f"| {_cell(f['id'])} | {_cell(f.get('file'))}:{_cell(f.get('line'))} | {_cell(f['message'])} |" for f in findings)
+def issue_body(slug: str, ids: list[str], findings: list[dict], unverifiable: list[dict] | None = None) -> str:
+    rows = "\n".join(f"| {_cell(f['id'])} | `{_cell(f.get('file'))}:{_cell(f.get('line'))}` | {_cell(f['message'])} |" for f in findings)
     return (f"Conformance drift in `{slug}` (checks {', '.join(ids)}), found by the scheduled fleet job. "
-            f"Fix the repository; this issue closes itself on the first clean run.\n\n| id | where | finding |\n| --- | --- | --- |\n{rows}\n")
+            f"Fix the repository; this issue closes itself on the first clean run.\n\n| id | where | finding |\n| --- | --- | --- |\n{rows}\n"
+            + (("\nNot verifiable with the read-only App token (informational, not drift):\n\n" + "\n".join(f"- {_cell(f['message'])}" for f in unverifiable) + "\n") if unverifiable else ""))
 
 
 def _is_fleet_issue(i: dict) -> bool:
     # The issues list also returns pull requests; a PR that happens to carry the label is not ours.
     return "pull_request" not in i and any((l if isinstance(l, str) else l.get("name")) == LABEL for l in i.get("labels") or [])
+
+
+def summary_text(results: list[dict]) -> str:
+    lines = ["## Fleet results", ""]
+    for r in sorted(results, key=lambda r: r["repo"]):
+        lines.append(f"- `{r['slug']}`: {len(r['findings'])} drift, {len(r.get('unverifiable') or [])} not verifiable")
+        lines += [f"  - not verifiable: {_cell(u['message'])}" for u in r.get("unverifiable") or []]
+    return "\n".join(lines) + "\n"
 
 
 def plan(results: list[dict], targets: list[str], open_issues: list[dict]) -> dict:
@@ -84,7 +99,7 @@ def plan(results: list[dict], targets: list[str], open_issues: list[dict]) -> di
         title = issue_title(repo)
         same = sorted((i for i in mine if i["title"] == title), key=lambda i: i["number"])
         if r["findings"]:
-            body = issue_body(r["slug"], r["ids"], r["findings"])
+            body = issue_body(r["slug"], r["ids"], r["findings"], r.get("unverifiable"))
             if not same:
                 actions.append({"op": "create", "title": title, "body": body})
             else:
@@ -162,10 +177,11 @@ def cmd_filter(a) -> int:
     if not isinstance(raw, list):
         raise FleetError(f"checker output {a.input} is not a list of findings")
     ids = [i for i in a.ids.split(",") if i]
-    res = {"repo": a.repo, "slug": a.slug, "ids": ids, "findings": filter_findings(raw, set(ids))}
+    drift, unver = split_findings(raw, set(ids))
+    res = {"repo": a.repo, "slug": a.slug, "ids": ids, "findings": drift, "unverifiable": unver}
     Path(a.output).parent.mkdir(parents=True, exist_ok=True)
     Path(a.output).write_text(json.dumps(res, indent=2) + "\n")
-    print(f"{a.slug}: {len(raw)} finding(s) from the checker, {len(res['findings'])} in {ids}")
+    print(f"{a.slug}: {len(raw)} finding(s) from the checker, {len(drift)} drift and {len(unver)} unverifiable in {ids}")
     return 0
 
 
@@ -173,6 +189,10 @@ def cmd_plan(a) -> int:
     results = [json.loads(p.read_text()) for p in sorted(Path(a.results).glob("*.json"))]
     issues = json.loads(Path(a.issues).read_text())
     p = plan(results, [t for t in a.targets.split(",") if t], issues)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as f:
+            f.write(summary_text(results))
     Path(a.output).write_text(json.dumps(p, indent=2) + "\n")
     print(json.dumps(p, indent=2))
     return 0

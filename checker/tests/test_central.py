@@ -912,6 +912,26 @@ class OsvGate(unittest.TestCase):
         quoted = f"{ann}ARG APP_VERSION=v1\nARG APP_COMMIT=\"{c}\"\nFROM x\n"
         self.assertEqual(self.upstream(quoted).stdout.split()[1], f"commit={c}")
 
+    def test_upstream_fails_closed_on_expanded_keys_onbuild_and_unsupported_constructs(self):
+        c = "1" * 40
+        ann = "# renovate: datasource=github-tags depName=a/b\n"
+        ok = f"{ann}ARG APP_VERSION=v1\nARG APP_COMMIT={c}\nFROM x\n"
+        self.assertEqual(self.upstream(ok).returncode, 0)
+        bad = {
+            "ARG key is a variable": ok + "ARG ${K}=1\n",
+            "ARG key starts with $": ok + "ARG $APP=1\n",
+            "ENV key is a variable": ok + "ENV ${K}=1\n",
+            "ARG key with a dash": ok + "ARG a-b=1\n",
+            "ONBUILD ARG": ok + f"ONBUILD ARG APP_COMMIT={'2' * 40}\n",
+            "ONBUILD ENV": ok + f"ONBUILD ENV APP_COMMIT={'2' * 40}\n",
+            "escape directive": "# escape=`\n" + ok,
+            "RUN heredoc": ok + "RUN <<EOT\necho x\nEOT\n",
+        }
+        for label, text in bad.items():
+            r = self.upstream(text)
+            self.assertEqual(r.returncode, 1, label)
+            self.assertIn("::error::upstream:", r.stdout, label)
+
     # ---- the run block, executed under the runner's `bash -e` with a stub docker
     def run_gate_block(self, docker_script: str, mode="S", ignore_in_tree=False):
         job = yaml.safe_load((WF / "build-image.yml").read_text())["jobs"]["scan"]

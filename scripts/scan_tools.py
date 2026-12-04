@@ -169,6 +169,7 @@ def cmd_buildcheck(a) -> int:
 # ---------------------------------------------------------------- OSV-Scanner on lockfiles (STANDARD 6.2, 7)
 _ANNOTATION = re.compile(r"# renovate: datasource=(\S+) depName=(\S+)")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 HIGH = 7.0  # CVSS: HIGH is 7.0-8.9 and CRITICAL 9.0-10.0, the same cut as Trivy's HIGH,CRITICAL
 
 
@@ -181,7 +182,8 @@ def cmd_upstream(a) -> int:
     # build use a commit this scan never saw. Every ARG/ENV is tokenised into key[=value] pairs (multi-pair ARG, quotes,
     # legacy `ENV k v`); anything that cannot be modelled fails closed.
     defaults: dict[str, list] = {"APP_COMMIT": [], "APP_VERSION": []}
-    problems: list[str] = []
+    # Anything hlib cannot read the way BuildKit does (this includes ONBUILD, whose wrapped ARG/ENV would run in a child build)
+    problems: list[str] = [f"line {ln_}: {why}" for ln_, why in df.unsupported]
     for ins in df.instrs:
         if ins.op not in ("ARG", "ENV"):
             continue
@@ -195,6 +197,9 @@ def cmd_upstream(a) -> int:
         else:
             pairs = [(t.split("=", 1)[0], t.split("=", 1)[1] if "=" in t else None) for t in toks]
         for k, v in pairs:
+            if not _IDENT.fullmatch(k):  # `$X`, `${X}` or quoted-expansion keys may be expanded by BuildKit into APP_COMMIT
+                problems.append(f"line {ins.line}: {ins.op} key {k!r} is not a plain identifier")
+                continue
             if k in defaults:
                 if ins.op == "ENV":
                     problems.append(f"line {ins.line}: ENV sets {k}")

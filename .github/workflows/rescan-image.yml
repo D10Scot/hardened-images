@@ -2,7 +2,8 @@ name: rescan-image
 
 # Reusable workflow (STANDARD 5): rescan the published rolling tags with today's vulnerability DB and open,
 # update or close one `cve` issue per image digest. Never holds id-token or packages: write.
-# NOT YET EXERCISED against a published image; see docs/known-defects.md KD-004.
+# Exercised against the published fixture (ghcr.io/d10scot/hardened-fixture) by rescan-fixture.yml: signature verify,
+# scan and the clean-path report. The open/update/close-on-finding paths are still unexercised; see KD-004.
 
 on:
   workflow_call:
@@ -10,6 +11,10 @@ on:
       image:
         type: string
         required: true
+      context:
+        description: Directory (relative to the repository root) holding .trivyignore.yaml and .grype.yaml
+        type: string
+        default: .
 
 permissions: {}
 
@@ -46,19 +51,26 @@ jobs:
         id: s
         env:
           IMAGE: ${{ inputs.image }}
+          CONTEXT: ${{ inputs.context }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
+          case "$CONTEXT" in /*|*..*|"") echo "::error::context must be a relative path without .."; exit 1;; esac
+          [ -f "src/$CONTEXT/.trivyignore.yaml" ] && [ -f "src/$CONTEXT/.grype.yaml" ] || { echo "::error::src/$CONTEXT lacks .trivyignore.yaml or .grype.yaml"; exit 1; }
           ref="ghcr.io/d10scot/$IMAGE"
           digest=$(docker buildx imagetools inspect "$ref:latest" --format '{{json .Manifest}}' | jq -r .digest)
+          # Signer identity form. github.repository is the CALLER's repository in a reusable workflow, so this is derived
+          # here and is not a caller input. The central repo calls publish-image.yml by path (`./`), so the SAN ends with
+          # the caller's ref; every other repo calls it by commit SHA. Exactly one form is accepted in each case.
+          if [ "$REPOSITORY" = D10Scot/hardened-images ]; then sig='refs/heads/main'; else sig='[0-9a-f]{40}'; fi
           cosign verify "$ref@$digest" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@[0-9a-f]{40}$' \
+            --certificate-identity-regexp "^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@${sig}\$" \
             --certificate-github-workflow-repository "$REPOSITORY" --certificate-github-workflow-ref refs/heads/main > /dev/null
           mkdir -p out
-          docker run --rm -v "$PWD/src/.trivyignore.yaml:/cfg/.trivyignore.yaml:ro" -v "$PWD/out:/out" "$TRIVY_IMAGE" image "$ref@$digest" \
+          docker run --rm -v "$PWD/src/$CONTEXT/.trivyignore.yaml:/cfg/.trivyignore.yaml:ro" -v "$PWD/out:/out" "$TRIVY_IMAGE" image "$ref@$digest" \
             --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /cfg/.trivyignore.yaml --format json --output /out/trivy.json --exit-code 0
-          docker run --rm -v "$PWD/src/.grype.yaml:/cfg/.grype.yaml:ro" "$GRYPE_IMAGE" "registry:$ref@$digest" --only-fixed -c /cfg/.grype.yaml -o json > out/grype.json
+          docker run --rm -v "$PWD/src/$CONTEXT/.grype.yaml:/cfg/.grype.yaml:ro" "$GRYPE_IMAGE" "registry:$ref@$digest" --only-fixed -c /cfg/.grype.yaml -o json > out/grype.json
           jq -n --slurpfile t out/trivy.json --slurpfile g out/grype.json '
             ([$t[0].Results[]?.Vulnerabilities[]?|select(.Severity=="HIGH" or .Severity=="CRITICAL")|{id:.VulnerabilityID,pkg:.PkgName,installed:.InstalledVersion,fixed:.FixedVersion,severity:.Severity,scanner:"trivy"}]
              + [$g[0].matches[]?|select(.vulnerability.severity=="High" or .vulnerability.severity=="Critical")|select((.vulnerability.fix.versions|length)>0)|{id:.vulnerability.id,pkg:.artifact.name,installed:.artifact.version,fixed:(.vulnerability.fix.versions|join(",")),severity:(.vulnerability.severity|ascii_upcase),scanner:"grype"}])' > out/findings.json

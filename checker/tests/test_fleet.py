@@ -2,7 +2,9 @@
 Each wrong edit named `test_mutation_*` must redden the structural check it targets."""
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import importlib.util
 import json
 import re
@@ -76,15 +78,19 @@ GOOD_RULESET = {"enforcement": "active", "target": "branch", "bypass_actors": []
     {"type": "pull_request"}, {"type": "non_fast_forward"}, {"type": "deletion"}, {"type": "required_linear_history"}]}
 
 
-def run_c12(repo, ruleset):
+def run_c12(repo, ruleset, fake_only=False):
+    rulesets = ruleset if isinstance(ruleset, list) else [ruleset]
+
     def fake(path, token):
         if path.endswith("/actions/permissions/workflow"):
             return {"default_workflow_permissions": "read"}
         if path.endswith("/rulesets"):
-            return [{"id": 1, "target": "branch"}]
+            return [{"id": i, "target": "branch"} for i in range(1, len(rulesets) + 1)]
         if "/rulesets/" in path:
-            return ruleset
+            return rulesets[int(path.rsplit("/", 1)[1]) - 1]
         return repo
+    if fake_only:
+        return fake
     orig, c = check.api, check.Checker(ROOT, "D10Scot/x", check.dt.date(2026, 12, 4))
     check.api = fake
     try:
@@ -120,6 +126,29 @@ class C12Visibility(unittest.TestCase):
         f = run_c12({"allow_auto_merge": False}, without(GOOD_RULESET, "bypass_actors"))
         self.assertEqual(check.drift(f), 1)
         self.assertEqual(len(f) - check.drift(f), 2)
+
+
+    def test_visible_bypass_is_never_masked_by_another_rulesets_hidden_field(self):
+        for order in ([without(GOOD_RULESET, "bypass_actors"), {**GOOD_RULESET, "bypass_actors": [{"actor_id": 5}]}],
+                      [{**GOOD_RULESET, "bypass_actors": [{"actor_id": 5}]}, without(GOOD_RULESET, "bypass_actors")]):
+            f = run_c12(GOOD_REPO, order)
+            self.assertEqual([x["message"] for x in f], ["ruleset has bypass actors"], f)
+
+    def test_exit_code_is_1_for_drift_and_0_for_unverifiable_only(self):
+        import os
+        for repo, want in ((GOOD_REPO, 0), (without(GOOD_REPO, "allow_auto_merge"), 0), ({**GOOD_REPO, "allow_auto_merge": False}, 1)):
+            orig, argv, env = check.api, sys.argv, dict(os.environ)
+            check.api = run_c12(repo, without(GOOD_RULESET, "bypass_actors"), fake_only=True)
+            sys.argv = ["check.py", "--repo", str(ROOT / "fixture"), "--slug", "D10Scot/hardened-images", "--rulesets", "--required-checks", "ci / result", "--format", "json"]
+            os.environ["GH_TOKEN"] = "t"
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = check.main()
+            finally:
+                check.api, sys.argv = orig, argv
+                os.environ.clear()
+                os.environ.update(env)
+            self.assertEqual(rc, want, repo)
 
 
 class SplitFindings(unittest.TestCase):

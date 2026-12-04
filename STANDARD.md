@@ -185,7 +185,7 @@ Workflow-level `permissions: {}`. Every job starts with
   host.
 - `smoke` uses `egress-policy: audit`, because the app may phone home.
 
-Each block list is sampled in audit mode first (PLAN task C6). Until then every job runs in `audit` (KD-005). Each `actions/checkout` sets
+Each block list is sampled in audit mode first (PLAN task C6). `verify-bases`, `build`, `scan` and `publish` run in `block` with explicit allowlists; every other job still runs in `audit` (KD-005). Each `actions/checkout` sets
 `persist-credentials: false`.
 
 The design rule: **the bytes that were scanned and smoke-tested are the bytes that are

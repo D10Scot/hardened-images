@@ -232,7 +232,7 @@ on, with a plain output format so findings fail the job), gitleaks over full his
 and the conformance checker (section 13). Each tool runs as a digest-pinned container
 (never a tool fetched or built at run time from a mutable tag, so `zizmor-action` and `rhysd/actionlint` are not used). It has a `result` aggregate job.
 
-`rescan-image.yml` takes the input `image` and no secrets (it pulls only our own published image with `GITHUB_TOKEN`). Its jobs are:
+`rescan-image.yml` takes the input `image`, an optional input `context` (default `.`, the directory holding `.trivyignore.yaml` and `.grype.yaml`; image repos use the template, which does not pass it, enforced by C05) and no secrets (it pulls only our own published image with `GITHUB_TOKEN`). Its jobs are:
 
 - `scan`, with `contents: read` and `packages: read`. It resolves the current digest of
   every published rolling tag and first verifies our own signature on it (as a
@@ -592,6 +592,7 @@ Image repos pin the preset to a central release tag. The preset contains:
   `internalChecksFilter: "strict"`. With these, no branch is created until the age has
   passed. That matters because platform automerge enqueues GitHub auto-merge at PR
   creation, so the age must be satisfied before the PR exists.
+  The one exception is `dhi.io/**`, which has no age wait (10.5).
 - `automergeType: "pr"`, `platformAutomerge: true`, `automergeStrategy: "squash"`, and
   `rebaseWhen: "behind-base-branch"`, which is needed with strict required checks.
 - `osvVulnerabilityAlerts: true`.
@@ -652,26 +653,26 @@ which needs admin rights (Renovate docs `mend-hosted/credentials.md`, checked
 2026-11-29). The config references them as `{{ secrets.DHI_TOKEN }}`. **User action**, see
 the open decision OD-2.
 
-### 10.5 OPEN DECISION OD-1: release age on `dhi.io` digests
+### 10.5 Decided (2026-12-03): no release-age wait for `dhi.io`
 
 Renovate ages a digest bump against the timestamp of the matched version. Docker Hub
 supplies one (`tag_last_pushed`). Registries that do not, such as GHCR, Quay and ECR,
 "cannot be aged", and under `timestamp-required` "these digest updates are held
 indefinitely" (Renovate docs, minimum-release-age.md). Whether `dhi.io` supplies a
-timestamp has **not been sampled** (PLAN task C8). If it does not:
+timestamp was never sampled (PLAN task C8), and the owner decided on 2026-12-03 that it
+does not matter: **`dhi.io` packages have no release-age wait.**
 
-- Keeping `timestamp-required` means DHI base patches never arrive, which defeats T3.
-- Switching `dhi.io` to `timestamp-optional` removes the 7-day cooldown the user chose
-  for base digests.
-- The proposed compromise, which needs the user's decision: `timestamp-optional`
-  scoped to `matchRegistryUrls: ["https://dhi.io"]` **and** `matchUpdateTypes:
-  ["digest"]` only, with automerge kept. The compensating controls are that every new
-  DHI digest must pass the section 6.3 gate (signed L3 provenance and a PASSED VSA),
-  then our full scan and smoke gate, before it merges. DHI digest bumps are mostly
-  vendor CVE fixes, where a 7-day hold is itself a risk.
+The preset sets a `packageRules` entry with `matchPackageNames: ["dhi.io/**"]` and
+`minimumReleaseAge: null`. Renovate documents `0 days` as treated the same as `null`
+(configuration-options, `minimumReleaseAge`). `matchPackageNames` is used rather than
+`matchRegistryUrls` because a Docker dependency's package name carries its registry
+host, so the match does not depend on how the manager fills `registryUrls`. Everything
+else keeps the 7-day `timestamp-required` policy.
 
-Until the user decides, the preset keeps `timestamp-required`. That is the fail-safe
-default.
+Rationale: DHI digest bumps are mostly vendor CVE fixes, where a 7-day hold is itself a
+risk, and every new DHI digest must pass the section 6.3 gate (signed L3 provenance and
+a PASSED VSA), then our full scan and smoke gate, before it merges. Automerge is kept.
+Configured but unobserved: no image repo runs Renovate yet (KD-009).
 
 ---
 
@@ -681,6 +682,7 @@ default.
 | --- | --- | --- | --- |
 | Rebuild | `build.yml` `schedule` | weekly, Mon 03:00 UTC | Runs the full pipeline from `main`, then publishes and records the reproducibility comparison (4.6). |
 | Rescan | `rescan.yml` `schedule` | weekly, Mon 05:00 UTC, plus `workflow_dispatch` | Runs section 5 and opens or closes `cve` issues. |
+| Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online plus C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
 | Renovate | Mend app | `schedule: ["before 6am on monday"]` in the preset | Opens bump PRs. |
 
 ---
@@ -812,7 +814,7 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | C09 | Ignore files: every Trivy entry has `statement` and `expired_at`, is not expired, and expires at most 90 days after its last change (via `git log`). The Grype id set equals the Trivy id set, and every Grype rule has a `reason`. | off |
 | C10 | `docs/VERIFY.md` contains the generated identity block for this repo byte for byte. `docs/SLSA.md` says either "observed" with a digest and date, or "Designed for L3, not observed:". | off |
 | C11 | `docs/known-defects.md` has the required table header. Its "Deviations" rows match `hardening.yaml.exceptions`. | off |
-| C12 | The ruleset matches 12.3: active, no bypass, required checks bound to integration 15368. Auto-merge is on. Default workflow permissions are read. | **on** (central scheduled job across all `*-hardened` repos) |
+| C12 | The ruleset matches 12.3: active, no bypass, required checks bound to integration 15368. Auto-merge is on. Default workflow permissions are read. | **on** (`fleet.yml`, weekly, across this repo and every onboarded `*-hardened` repo) |
 
 **Break-checks (required):** for each check ID, `checker/tests/` holds a conformant
 fixture repo and one mutation per check, named after the wrong edit it makes, for
@@ -845,7 +847,7 @@ The central repo is held to the same standard as the image repos, adapted to it.
 
 | ID | Item | Default until decided |
 | --- | --- | --- |
-| OD-1 | `dhi.io` digest release age (10.5) | `timestamp-required`, so DHI digests may stall. |
+| OD-1 | `dhi.io` digest release age (10.5) | DECIDED 2026-12-03: no release-age wait for `dhi.io`; all else 7 days. |
 | OD-2 | The Mend-hosted Renovate app needs the DHI token in the Mend portal's org secrets (10.4). | Renovate cannot look up `dhi.io` until the user adds it. |
 | OD-3 | A permanent canary caller repo is needed to sample identities across repos (PLAN C1). The proposed name, `D10Scot/canary-hardened`, does not follow the `<app>-hardened` naming rule. Alternative: use the first real image repo as the sample. | Use the first real image repo. No extra repo. |
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |

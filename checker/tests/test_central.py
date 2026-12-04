@@ -4,6 +4,7 @@ generated-workflow sync, resolve.py's parsing of mounts and ADD, and smoke's ins
 Each test has a named wrong edit that must redden it; see the mutation tests below."""
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import re
@@ -610,6 +611,180 @@ class RescanWithoutSecrets(unittest.TestCase):
         for p in (WF / "rescan-image.yml", ROOT / "templates/.github/workflows/rescan.yml", ROOT / "fixture/.github/workflows/rescan.yml"):
             self.assertNotIn("DHI_", p.read_text(), p.name)
             self.assertNotIn("secrets:", p.read_text().replace("secrets.GITHUB_TOKEN", ""), p.name)
+
+
+# ---------------------------------------------------------------- KD-004: rescan identity forms and the fixture caller
+RESCAN_SAN = "https://github.com/D10Scot/hardened-images/.github/workflows/publish-image.yml@"
+SHA40 = "a" * 40
+
+
+def rescan_identity(text: str) -> tuple[str, str, str]:
+    """(central-repo form, other-repo form, regexp template) as written in rescan-image.yml's verify step."""
+    m = re.search(r"""if \[ "\$REPOSITORY" = (\S+) \]; then sig='([^']*)'; else sig='([^']*)'; fi""", text)
+    r = re.search(r'--certificate-identity-regexp "(\^[^"]*)"', text)
+    if not m or not r:
+        raise AssertionError("rescan-image.yml verify step no longer has the repository-derived identity form")
+    if m.group(1) != "D10Scot/hardened-images":
+        raise AssertionError(f"same-repo form is selected by {m.group(1)}, not the central repository")
+    return m.group(2), m.group(3), r.group(1)
+
+
+def rescan_regexp(text: str, repo: str) -> re.Pattern:
+    same, cross, tmpl = rescan_identity(text)
+    sig = same if repo == "D10Scot/hardened-images" else cross
+    # Go's RE2 `$` (no multiline flag) is end of text; Python's also matches before a trailing newline, so use \\Z.
+    return re.compile(tmpl.replace("${sig}", sig).replace("\\$", "\\Z"))
+
+
+class RescanIdentity(unittest.TestCase):
+    text = (WF / "rescan-image.yml").read_text()
+
+    def test_central_repo_accepts_exactly_refs_heads_main(self):
+        rx = rescan_regexp(self.text, "D10Scot/hardened-images")
+        self.assertTrue(rx.search(RESCAN_SAN + "refs/heads/main"))
+        for bad in (RESCAN_SAN + SHA40, RESCAN_SAN + "refs/heads/main2", RESCAN_SAN + "refs/heads/evil", RESCAN_SAN + "refs/tags/v1",
+                    RESCAN_SAN + "refs/heads/main\n", "https://github.com/evil/hardened-images/.github/workflows/publish-image.yml@refs/heads/main"):
+            self.assertIsNone(rx.search(bad), bad)
+
+    def test_other_repos_accept_exactly_a_40_hex_sha(self):
+        rx = rescan_regexp(self.text, "D10Scot/foo-hardened")
+        self.assertTrue(rx.search(RESCAN_SAN + SHA40))
+        for bad in (RESCAN_SAN + "refs/heads/main", RESCAN_SAN + SHA40[:39], RESCAN_SAN + SHA40 + "0", RESCAN_SAN + "G" * 40):
+            self.assertIsNone(rx.search(bad), bad)
+
+    def test_cosign_still_pins_the_workflow_repository_and_ref(self):
+        self.assertIn('--certificate-github-workflow-repository "$REPOSITORY"', self.text)
+        self.assertIn("--certificate-github-workflow-ref refs/heads/main", self.text)
+
+    def test_context_guard_rejects_absolute_dotdot_and_empty(self):
+        m = re.search(r'case "\$CONTEXT" in ([^)]*)\) echo "::error::[^"]*"; exit 1;; esac', self.text)
+        self.assertIsNotNone(m, 'the case "$CONTEXT" guard is missing or changed')
+        self.assertEqual(m.group(1), '/*|*..*|""')
+
+    def test_selector_is_not_a_caller_input(self):
+        doc = yaml.safe_load(self.text)
+        self.assertEqual(list(doc[True]["workflow_call"]["inputs"]), ["image", "context"])
+
+    def test_mutation_loosened_forms_are_red(self):
+        for old, new in (("sig='refs/heads/main'", "sig='.*'"), ("sig='[0-9a-f]{40}'", "sig='.*'"), ("sig='[0-9a-f]{40}'", "sig='[0-9a-f]+'"),
+                         ("sig='refs/heads/main'", "sig='refs/heads/.*'")):
+            self.assertIn(old, self.text)
+            mut = self.text.replace(old, new)
+            with self.assertRaises(AssertionError, msg=f"{old} -> {new} must redden the identity tests"):
+                same = rescan_regexp(mut, "D10Scot/hardened-images")
+                cross = rescan_regexp(mut, "D10Scot/foo-hardened")
+                self.assertTrue(same.search(RESCAN_SAN + "refs/heads/main"))
+                self.assertIsNone(same.search(RESCAN_SAN + "refs/heads/evil"))
+                self.assertIsNone(same.search(RESCAN_SAN + SHA40))
+                self.assertTrue(cross.search(RESCAN_SAN + SHA40))
+                self.assertIsNone(cross.search(RESCAN_SAN + "refs/heads/main"))
+                self.assertIsNone(cross.search(RESCAN_SAN + SHA40 + "0"))
+
+
+class RescanFixtureCaller(unittest.TestCase):
+    doc = yaml.safe_load((WF / "rescan-fixture.yml").read_text())
+
+    @staticmethod
+    def problems(caller: dict, called: dict, ci: dict) -> list[str]:
+        out = []
+        on = caller[True]
+        if set(on) != {"schedule", "workflow_dispatch"}:
+            out.append(f"triggers are {sorted(on)}")
+        if caller.get("permissions") != {}:
+            out.append("top-level permissions must be {}")
+        job = caller["jobs"]["rescan"]
+        need: dict[str, str] = {}
+        for j in called["jobs"].values():
+            for k, v in (j.get("permissions") or {}).items():
+                if v != "none":
+                    need[k] = "write" if "write" in (v, need.get(k)) else v
+        if job.get("permissions") != need:
+            out.append(f"caller grants {job.get('permissions')}, the called jobs need exactly {need}")
+        if job.get("uses") != "./.github/workflows/rescan-image.yml" or job.get("with") != {"image": "hardened-fixture", "context": "fixture"}:
+            out.append("must call ./.github/workflows/rescan-image.yml with image: hardened-fixture, context: fixture")
+        if "secrets" in job:
+            out.append("passes secrets")
+        if "rescan" in json.dumps(ci["jobs"]):
+            out.append("rescan is wired into ci.yml")
+        return out
+
+    def load(self):
+        return copy.deepcopy(self.doc), yaml.safe_load((WF / "rescan-image.yml").read_text()), yaml.safe_load((WF / "ci.yml").read_text())
+
+    def test_caller_is_weekly_manual_and_grants_the_union_of_called_permissions(self):
+        self.assertEqual(self.problems(*self.load()), [])
+        self.assertEqual(self.doc[True]["schedule"], [{"cron": "0 5 * * 1"}], "STANDARD 11: weekly, Mon 05:00 UTC")
+
+    def test_mutation_missing_permission_is_flagged(self):
+        c, r, ci = self.load()
+        del c["jobs"]["rescan"]["permissions"]["issues"]
+        self.assertTrue(any("need exactly" in x for x in self.problems(c, r, ci)))
+
+    def test_mutation_extra_permission_is_flagged(self):
+        c, r, ci = self.load()
+        c["jobs"]["rescan"]["permissions"]["id-token"] = "write"
+        self.assertTrue(any("need exactly" in x for x in self.problems(c, r, ci)))
+
+    def test_mutation_wired_into_ci_is_flagged(self):
+        c, r, ci = self.load()
+        ci["jobs"]["rescan"] = {"uses": "./.github/workflows/rescan-fixture.yml"}
+        self.assertTrue(any("ci.yml" in x for x in self.problems(c, r, ci)))
+
+
+class RescanConfigContext(unittest.TestCase):
+    def test_ignore_files_come_from_the_context_dir_and_a_missing_file_fails_before_docker_makes_a_directory(self):
+        t = (WF / "rescan-image.yml").read_text()
+        self.assertNotIn("src/.trivyignore.yaml", t)
+        self.assertNotIn("src/.grype.yaml", t)
+        self.assertIn("src/$CONTEXT/.trivyignore.yaml:/cfg", t)
+        self.assertIn("src/$CONTEXT/.grype.yaml:/cfg", t)
+        self.assertIn('[ -f "src/$CONTEXT/.trivyignore.yaml" ] && [ -f "src/$CONTEXT/.grype.yaml" ]', t)
+
+
+class RenovatePresetDhiAge(unittest.TestCase):
+    """OD-1 / KD-009: dhi.io has no release-age wait; everything else keeps 7 days, timestamp-required."""
+    cfg = json.loads((ROOT / "renovate/image.json").read_text())
+
+    @staticmethod
+    def problems(cfg: dict) -> list[str]:
+        out = []
+        if cfg.get("minimumReleaseAge") != "7 days" or cfg.get("minimumReleaseAgeBehaviour") != "timestamp-required":
+            out.append("global age policy must stay 7 days / timestamp-required")
+        rules = [r for r in cfg["packageRules"] if "minimumReleaseAge" in r or "minimumReleaseAgeBehaviour" in r]
+        dhi = [r for r in rules if r.get("matchPackageNames") == ["dhi.io/**"] and "minimumReleaseAge" in r and r["minimumReleaseAge"] in (None, "0 days")]
+        if len(dhi) != 1:
+            out.append("no single dhi.io/** rule with minimumReleaseAge null")
+        if len(rules) != len(dhi):
+            out.append("another packageRule touches minimumReleaseAge, so something other than dhi.io is exempt or changed")
+        return out
+
+    def test_only_dhi_io_is_exempt_from_the_age_wait(self):
+        # Exact strings, not fnmatch semantics (fnmatch's `*` crosses `/`, minimatch's `**` is what Renovate uses).
+        # Evidence that the match target is right: a real Renovate run (`--platform=local --dry-run=extract`, reviewer of PR #12)
+        # extracted a dhi.io base with depName/packageName `dhi.io/static`, which `dhi.io/**` matches.
+        self.assertEqual(self.problems(self.cfg), [])
+        rules = [r for r in self.cfg["packageRules"] if "minimumReleaseAge" in r]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["matchPackageNames"], ["dhi.io/**"])
+        self.assertIsNone(rules[0]["minimumReleaseAge"])
+        self.assertIn("minimumReleaseAge", rules[0])
+
+    def test_mutation_rule_removed_is_flagged(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["packageRules"] = [r for r in cfg["packageRules"] if "minimumReleaseAge" not in r]
+        self.assertTrue(any("no single dhi.io/** rule" in x for x in self.problems(cfg)))
+
+    def test_mutation_rule_widened_to_everything_is_flagged(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        for r in cfg["packageRules"]:
+            if "minimumReleaseAge" in r:
+                r["matchPackageNames"] = ["*"]
+        self.assertTrue(any("no single dhi.io/** rule" in x for x in self.problems(cfg)))
+
+    def test_mutation_global_age_dropped_is_flagged(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["minimumReleaseAge"] = None
+        self.assertTrue(any("global age policy" in x for x in self.problems(cfg)))
 
 
 class CiVerifyFixtureIdentity(unittest.TestCase):

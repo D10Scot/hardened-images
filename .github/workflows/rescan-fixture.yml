@@ -1,0 +1,24 @@
+name: rescan-fixture
+
+# Weekly rescan of the published fixture (STANDARD 11), and the only live exercise of rescan-image.yml (KD-004).
+# Deliberately NOT part of ci.yml / `ci / result`: a new CVE in the fixture must open an issue, not block merges.
+# Same-repo call by path, so rescan-image.yml accepts the `@refs/heads/main` signer form (derived there from github.repository).
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  rescan:
+    # The union of what the called jobs declare (scan: contents, packages; report: issues). A missing one is a startup failure.
+    permissions:
+      contents: read
+      packages: read
+      issues: write
+    uses: ./.github/workflows/rescan-image.yml
+    with:
+      image: hardened-fixture
+      context: fixture  # the central repo has no root ignore files; the fixture's are fixture/.trivyignore.yaml and .grype.yaml

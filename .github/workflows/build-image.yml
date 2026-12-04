@@ -182,6 +182,11 @@ jobs:
             --key "$GITHUB_WORKSPACE/central/keys/dhi.pub" --expected-key-sha256 "$DHI_KEY_SHA256" \
             --final-base "$FINAL_BASE" --diff-ids-out "$RUNNER_TEMP/final-diff-ids.json" \
             --hardening "$CONTEXT/hardening.yaml" --allow-missing-tlog --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: "THROWAWAY: S3 redirect probe (KD-021)"
+        env:
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+        run: python -I "$GITHUB_WORKSPACE/central/scripts/bc_s3_probe.py" 40
       - name: Export the verified final base's layer diff_ids (checked after the build by buildcheck)
         id: diffids
         run: echo "final_diff_ids=$(jq -c . "$RUNNER_TEMP/final-diff-ids.json")" >> "$GITHUB_OUTPUT"

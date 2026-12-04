@@ -12,9 +12,19 @@
       image_ref: ${{ steps.push.outputs.image_ref }}
       subjects: ${{ steps.push.outputs.subjects }}
     steps:
+      # Egress policy (KD-005). Observed in audit over 12 runs. ghcr.io and pkg-containers.githubusercontent.com: the registry push.
+      # *.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            *.blob.core.windows.net:443
+            files.pythonhosted.org:443
+            ghcr.io:443
+            github.com:443
+            pkg-containers.githubusercontent.com:443
+            pypi.org:443
+            results-receiver.actions.githubusercontent.com:443
       - name: Assert the central checkout identity (T7)
         env:
           WF_REPO: ${{ job.workflow_repository }}

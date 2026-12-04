@@ -1163,5 +1163,98 @@ class OsvGate(unittest.TestCase):
         self.assertEqual(len(log.strip().splitlines()), 2)
 
 
+# ---------------------------------------------------------------- harden-runner egress (PLAN C6, KD-005)
+EGRESS_JOBS = ("verify-bases", "build", "scan", "publish")
+DHI_REDIRECT_HOSTS = ("production.cloudfront.docker.com:443", "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443")
+
+
+def egress_problems(wf: dict) -> list[str]:
+    """Problems with the harden-runner step of the four C6 jobs of one parsed workflow."""
+    out = []
+    for name in EGRESS_JOBS:
+        job = wf["jobs"].get(name)
+        if job is None:
+            continue
+        hr = [s for s in job["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@")]
+        if len(hr) != 1:
+            out.append(f"{name}: expected exactly one harden-runner step, found {len(hr)}")
+            continue
+        w = hr[0].get("with") or {}
+        eps = str(w.get("allowed-endpoints", "")).split()
+        if w.get("egress-policy") != "block":
+            out.append(f"{name}: egress-policy is {w.get('egress-policy')!r}, expected block")
+        if not eps:
+            out.append(f"{name}: block without a non-empty allowed-endpoints")
+        if any(not re.fullmatch(r"[*a-z0-9.-]+:\d+", e) for e in eps):
+            out.append(f"{name}: allowed-endpoints entries must be host:port")
+        if "dhi.io:443" in eps:
+            for h in DHI_REDIRECT_HOSTS:
+                if h not in eps:
+                    out.append(f"{name}: pulls dhi.io but does not allow the redirect target {h} (KD-021)")
+        if name == "publish" and "ghcr.io:443" not in eps:
+            out.append("publish: ghcr.io:443 is not allowed")
+    return out
+
+
+class HardenRunnerEgress(unittest.TestCase):
+    FILES = ("build-image.yml", "publish-image.yml")
+
+    def load(self, fn):
+        return yaml.safe_load((WF / fn).read_text())
+
+    def test_four_jobs_block_with_allowlists(self):
+        for fn in self.FILES:
+            wf = self.load(fn)
+            want = set(EGRESS_JOBS) - ({"publish"} if fn == "build-image.yml" else set())
+            self.assertEqual(set(EGRESS_JOBS) & set(wf["jobs"]), want, fn)
+            self.assertEqual(egress_problems(wf), [], fn)
+
+    def test_dhi_pullers_are_seen_by_the_check(self):
+        # The redirect-host rule only fires for jobs that list dhi.io; make sure build and verify-bases do.
+        for fn in self.FILES:
+            jobs = self.load(fn)["jobs"]
+            for name in ("verify-bases", "build"):
+                hr = next(s for s in jobs[name]["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
+                self.assertIn("dhi.io:443", hr["with"]["allowed-endpoints"].split(), f"{fn}:{name}")
+
+    def test_other_jobs_stay_audit(self):
+        for fn in self.FILES:
+            for name, job in self.load(fn)["jobs"].items():
+                if name in EGRESS_JOBS:
+                    continue
+                for s in job.get("steps", []):
+                    if str(s.get("uses", "")).startswith("step-security/harden-runner@"):
+                        self.assertEqual(s["with"]["egress-policy"], "audit", f"{fn}:{name} is out of C6 scope (KD-005)")
+
+    def mutate(self, job, edit):
+        wf = copy.deepcopy(self.load("publish-image.yml"))
+        hr = next(s for s in wf["jobs"][job]["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
+        edit(hr["with"])
+        return egress_problems(wf)
+
+    def test_mutation_audit_is_flagged(self):
+        for job in EGRESS_JOBS:
+            p = self.mutate(job, lambda w: w.update({"egress-policy": "audit"}))
+            self.assertTrue(any("expected block" in x for x in p), (job, p))
+
+    def test_mutation_empty_allowlist_is_flagged(self):
+        p = self.mutate("scan", lambda w: w.update({"allowed-endpoints": ""}))
+        self.assertTrue(any("non-empty allowed-endpoints" in x for x in p), p)
+
+    def test_mutation_missing_redirect_host_is_flagged(self):
+        for job in ("verify-bases", "build"):
+            for h in DHI_REDIRECT_HOSTS:
+                p = self.mutate(job, lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace(h, "")}))
+                self.assertTrue(any(h in x and "KD-021" in x for x in p), (job, h, p))
+
+    def test_mutation_publish_without_ghcr_is_flagged(self):
+        p = self.mutate("publish", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace("ghcr.io:443", "")}))
+        self.assertTrue(any("ghcr.io:443 is not allowed" in x for x in p), p)
+
+    def test_mutation_bare_host_is_flagged(self):
+        p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"] + " example.com"}))
+        self.assertTrue(any("host:port" in x for x in p), p)
+
+
 if __name__ == "__main__":
     unittest.main()

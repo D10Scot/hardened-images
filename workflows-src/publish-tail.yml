@@ -14,7 +14,7 @@
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs. ghcr.io and pkg-containers.githubusercontent.com: the registry push.
       # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
-      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
+      # The agent allows it implicitly; listed as insurance against a future agent change (it is in the agent's hardcoded list, not the meta fetch), and narrowed so it is not any Azure account.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: block

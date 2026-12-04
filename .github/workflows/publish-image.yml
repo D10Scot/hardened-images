@@ -129,7 +129,7 @@ jobs:
     steps:
       # Egress policy (KD-005). Observed in audit over 11 runs; dhi.io blobs redirect to CloudFront OR S3 (KD-021), so both.
       # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
-      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
+      # The agent allows it implicitly; listed as insurance against a future agent change (it is in the agent's hardcoded list, not the meta fetch), and narrowed so it is not any Azure account.
       # release-assets.githubusercontent.com: the cosign release download.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
@@ -211,7 +211,7 @@ jobs:
       # Egress policy (KD-005). Observed in audit over 12 runs, both architectures.
       # dhi.io blobs redirect to CloudFront OR S3 (KD-021), so both are allowed on every leg.
       # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
-      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
+      # The agent allows it implicitly; listed as insurance against a future agent change (it is in the agent's hardcoded list, not the meta fetch), and narrowed so it is not any Azure account.
       # Docker Hub hosts: the BuildKit and syntax images pulled by the daemon.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
@@ -308,7 +308,7 @@ jobs:
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs.
       # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
-      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
+      # The agent allows it implicitly; listed as insurance against a future agent change (it is in the agent's hardcoded list, not the meta fetch), and narrowed so it is not any Azure account.
       # Docker Hub/S3/CloudFront/ghcr.io: tool images pulled by dockerd; mirror.gcr.io, check.trivy.dev: Trivy DB;
       # *.anchore.io: Grype DB; api.osv.dev: OSV-Scanner and the GHSA lookup; github.com: upstream fetch;
       # api.github.com: SARIF upload; proxy.golang.org, pypi.org, files.pythonhosted.org: tooling installs.
@@ -581,7 +581,7 @@ jobs:
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs. ghcr.io and pkg-containers.githubusercontent.com: the registry push.
       # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
-      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
+      # The agent allows it implicitly; listed as insurance against a future agent change (it is in the agent's hardcoded list, not the meta fetch), and narrowed so it is not any Azure account.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: block

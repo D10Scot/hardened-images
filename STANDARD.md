@@ -182,10 +182,11 @@ Workflow-level `permissions: {}`. Every job starts with
   hosts that the image repo declares in `hardening.yaml` `egress.build`, for example
   `registry.npmjs.org` or `proxy.golang.org`. A declared list can only add named
   hosts. It is a declared parameter, and the checker (C07) requires a reason for each
-  host.
+  host. Not implemented yet: today `build` gets only the central baseline (including
+  `proxy.golang.org`) and `egress.build` is not wired into it (KD-023).
 - `smoke` uses `egress-policy: audit`, because the app may phone home.
 
-Each block list is sampled in audit mode first (PLAN task C6). Until then every job runs in `audit` (KD-005). Each `actions/checkout` sets
+Each block list is sampled in audit mode first (PLAN task C6). `verify-bases`, `build`, `scan` and `publish` run in `block` with explicit allowlists; every other job still runs in `audit` (KD-005). Each `actions/checkout` sets
 `persist-credentials: false`.
 
 The design rule: **the bytes that were scanned and smoke-tested are the bytes that are

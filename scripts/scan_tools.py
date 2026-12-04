@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+import shlex
 import sys
 import tarfile
 from pathlib import Path
@@ -176,15 +177,39 @@ def cmd_upstream(a) -> int:
     text = Path(a.dockerfile).read_text()
     raw = text.splitlines()
     df = hlib.parse_dockerfile(text)
-    # Exactly one default of each: a later stage redeclaring APP_COMMIT would make the build use a commit this scan never saw.
-    commits = [ins for ins in df.instrs if ins.op == "ARG" and ins.args.startswith("APP_COMMIT=")]
-    versions = [ins for ins in df.instrs if ins.op == "ARG" and ins.args.startswith("APP_VERSION=")]
-    annotations = [l for l in raw if _ANNOTATION.match(l.strip())]
-    if len(commits) != 1 or len(versions) != 1 or len(annotations) != 1:
-        print(f"::error::upstream: the Dockerfile must declare exactly one `ARG APP_COMMIT=` default (found {len(commits)}), one `ARG APP_VERSION=` (found {len(versions)}) and one renovate annotation (found {len(annotations)}); otherwise the scanned commit may not be the built one")
+    # Exactly one defaulted ARG of each name and no ENV that sets them: a later stage redeclaring APP_COMMIT would make the
+    # build use a commit this scan never saw. Every ARG/ENV is tokenised into key[=value] pairs (multi-pair ARG, quotes,
+    # legacy `ENV k v`); anything that cannot be modelled fails closed.
+    defaults: dict[str, list] = {"APP_COMMIT": [], "APP_VERSION": []}
+    problems: list[str] = []
+    for ins in df.instrs:
+        if ins.op not in ("ARG", "ENV"):
+            continue
+        try:
+            toks = shlex.split(ins.args, posix=True)
+        except ValueError as e:
+            problems.append(f"line {ins.line}: cannot tokenise `{ins.op} {ins.args}` ({e})")
+            continue
+        if ins.op == "ENV" and toks and "=" not in toks[0]:
+            pairs = [(toks[0], " ".join(toks[1:]))]  # legacy `ENV key value`
+        else:
+            pairs = [(t.split("=", 1)[0], t.split("=", 1)[1] if "=" in t else None) for t in toks]
+        for k, v in pairs:
+            if k in defaults:
+                if ins.op == "ENV":
+                    problems.append(f"line {ins.line}: ENV sets {k}")
+                elif v is not None:
+                    defaults[k].append((ins, v))
+    if problems:
+        print("::error::upstream: " + "; ".join(problems) + "; the scanned commit may not be the built one")
         return 1
-    commit = hlib.arg_default(df, "APP_COMMIT")
-    ln = versions[0].line
+    annotations = [l for l in raw if _ANNOTATION.match(l.strip())]
+    nc, nv = len(defaults["APP_COMMIT"]), len(defaults["APP_VERSION"])
+    if nc != 1 or nv != 1 or len(annotations) != 1:
+        print(f"::error::upstream: the Dockerfile must declare exactly one `ARG APP_COMMIT=` default (found {nc}), one `ARG APP_VERSION=` default (found {nv}) and one renovate annotation (found {len(annotations)}); otherwise the scanned commit may not be the built one")
+        return 1
+    commit = defaults["APP_COMMIT"][0][1]
+    ln = defaults["APP_VERSION"][0][0].line
     prev = next((raw[j].strip() for j in range(ln - 2, -1, -1) if raw[j].strip()), "") if ln else ""
     m = _ANNOTATION.match(prev)
     if not m or m.group(1) != "github-tags" or not _REPO.fullmatch(m.group(2)):
@@ -255,16 +280,21 @@ def osv_gate(doc: dict, ignores: list[dict], lookup=ghsa_severity) -> tuple[list
                     if not ghsa:
                         warnings.append(f"{label}: no severity in OSV and no GHSA alias to rate it, fixed in {', '.join(fixed)}; not gated")
                         continue
-                    try:
-                        rating = lookup(ghsa[0])
-                    except Exception as e:  # network, HTTP or shape: a finding we cannot rate is not a pass
-                        blocking.append(f"{label}: no severity in OSV and the severity lookup of {ghsa[0]} failed ({type(e).__name__}: {e}); failing closed")
+                    ratings, failed = [], []
+                    for gid in ghsa:  # every alias: a lenient first alias must not hide a HIGH second one
+                        try:
+                            ratings.append(lookup(gid))
+                        except Exception as e:  # network, HTTP or shape: a finding we cannot rate is not a pass
+                            failed.append(f"{gid} ({type(e).__name__}: {e})")
+                    if failed:
+                        blocking.append(f"{label}: no severity in OSV and the severity lookup of {', '.join(failed)} failed; failing closed")
                         continue
+                    rating = max(ratings, key=("LOW", "MODERATE", "HIGH", "CRITICAL").index)
                     if rating not in ("HIGH", "CRITICAL"):
-                        warnings.append(f"{label}: no severity in OSV, {ghsa[0]} rated {rating}, fixed in {', '.join(fixed)}; not gated")
+                        warnings.append(f"{label}: no severity in OSV, {'/'.join(ghsa)} rated {rating}, fixed in {', '.join(fixed)}; not gated")
                         continue
                     ghsa_high, sev = True, 9.0 if rating == "CRITICAL" else HIGH
-                    label += f" [rated {rating} via {ghsa[0]}]"
+                    label += f" [rated {rating} via {'/'.join(ghsa)}]"
                 else:
                     try:
                         sev = float(ms)

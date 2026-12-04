@@ -830,7 +830,7 @@ class OsvGate(unittest.TestCase):
     def test_lookup_error_on_a_fixable_unrated_finding_fails_closed_and_names_it(self):
         blocking, _, _ = self.st.osv_gate(self.unrated(), [], self.lookup_stub({"GHSA-aaaa-bbbb-cccc": OSError("HTTP 503")}))
         self.assertEqual(len(blocking), 1)
-        for want in ("GO-2026-0001", "lookup of GHSA-aaaa-bbbb-cccc failed", "OSError: HTTP 503", "failing closed"):
+        for want in ("GO-2026-0001", "lookup of GHSA-aaaa-bbbb-cccc (OSError: HTTP 503) failed", "failing closed"):
             self.assertIn(want, blocking[0])
 
     def test_unfixed_unrated_is_not_looked_up(self):
@@ -870,6 +870,47 @@ class OsvGate(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("exactly one `ARG APP_COMMIT=`", r.stdout)
         self.assertEqual(self.upstream(ok + f"{ann}ARG APP_VERSION=v2\n").returncode, 1)
+
+    def two_ghsa(self):
+        return osv_doc("", ids=("GO-2026-0001", "GHSA-aaaa-bbbb-cccc", "GHSA-dddd-eeee-ffff"))
+
+    def test_every_ghsa_alias_is_looked_up_and_the_highest_rating_wins(self):
+        for first, second in (("MODERATE", "HIGH"), ("HIGH", "MODERATE")):
+            stub = self.lookup_stub({"GHSA-aaaa-bbbb-cccc": first, "GHSA-dddd-eeee-ffff": second})
+            blocking, _, _ = self.st.osv_gate(self.two_ghsa(), [], stub)
+            self.assertEqual(len(blocking), 1, (first, second, blocking))
+            self.assertEqual(sorted(stub.calls), ["GHSA-aaaa-bbbb-cccc", "GHSA-dddd-eeee-ffff"])
+        blocking, warnings, _ = self.st.osv_gate(self.two_ghsa(), [], self.lookup_stub({"GHSA-aaaa-bbbb-cccc": "LOW", "GHSA-dddd-eeee-ffff": "MODERATE"}))
+        self.assertEqual(blocking, [])
+        self.assertTrue(any("rated MODERATE" in w for w in warnings), warnings)
+
+    def test_a_failed_lookup_of_any_alias_fails_closed_even_if_another_is_low(self):
+        stub = self.lookup_stub({"GHSA-aaaa-bbbb-cccc": "LOW", "GHSA-dddd-eeee-ffff": OSError("HTTP 503")})
+        blocking, _, _ = self.st.osv_gate(self.two_ghsa(), [], stub)
+        self.assertEqual(len(blocking), 1)
+        self.assertIn("GHSA-dddd-eeee-ffff (OSError: HTTP 503)", blocking[0])
+
+    def test_upstream_fails_closed_on_every_way_to_set_or_hide_app_commit(self):
+        c = "1" * 40
+        ann = "# renovate: datasource=github-tags depName=a/b\n"
+        ok = f"{ann}ARG APP_VERSION=v1\nARG APP_COMMIT={c}\nFROM x\nARG APP_COMMIT\n"
+        self.assertEqual(self.upstream(ok).returncode, 0, "a stage re-declaring ARG APP_COMMIT without a default is the normal pattern")
+        bad = {
+            "multi-pair ARG": ok + f"ARG FOO=1 APP_COMMIT={'2' * 40}\n",
+            "quoted second default": ok + f"ARG \"APP_COMMIT={'2' * 40}\"\n",
+            "ENV k=v": ok + f"ENV APP_COMMIT={'2' * 40}\n",
+            "ENV among pairs": ok + f"ENV FOO=1 APP_COMMIT={'2' * 40}\n",
+            "legacy ENV k v": ok + f"ENV APP_COMMIT {'2' * 40}\n",
+            "ENV APP_VERSION": ok + "ENV APP_VERSION=v9\n",
+            "unterminated quote": ok + "ARG FOO=\"bar\n",
+            "second APP_VERSION pair": ok + "ARG X=1 APP_VERSION=v2\n",
+        }
+        for label, text in bad.items():
+            self.assertEqual(self.upstream(text).returncode, 1, label)
+        multi_first = f"{ann}ARG FOO=1 APP_VERSION=v1\nARG APP_COMMIT={c}\nFROM x\n"
+        self.assertEqual(self.upstream(multi_first).returncode, 0, "a defaulted pair inside a multi-pair ARG is still found")
+        quoted = f"{ann}ARG APP_VERSION=v1\nARG APP_COMMIT=\"{c}\"\nFROM x\n"
+        self.assertEqual(self.upstream(quoted).stdout.split()[1], f"commit={c}")
 
     # ---- the run block, executed under the runner's `bash -e` with a stub docker
     def run_gate_block(self, docker_script: str, mode="S", ignore_in_tree=False):

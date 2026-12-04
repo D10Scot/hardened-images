@@ -1165,6 +1165,8 @@ class OsvGate(unittest.TestCase):
 
 # ---------------------------------------------------------------- harden-runner egress (PLAN C6, KD-005)
 EGRESS_JOBS = ("verify-bases", "build", "scan", "publish")
+ALLOWED_WILDCARDS = ("productionresultssa*.blob.core.windows.net:443",)
+REDIRECTING_REGISTRIES = ("dhi.io:443", "registry-1.docker.io:443")  # both answer blob GETs with a CloudFront or S3 redirect
 DHI_REDIRECT_HOSTS = ("production.cloudfront.docker.com:443", "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443")
 
 
@@ -1187,12 +1189,17 @@ def egress_problems(wf: dict) -> list[str]:
             out.append(f"{name}: block without a non-empty allowed-endpoints")
         if any(not re.fullmatch(r"[*a-z0-9.-]+:\d+", e) for e in eps):
             out.append(f"{name}: allowed-endpoints entries must be host:port")
-        if "dhi.io:443" in eps:
+        for e in eps:
+            if "*" in e and e not in ALLOWED_WILDCARDS:
+                out.append(f"{name}: wildcard entry {e!r} is not on the allowed list {ALLOWED_WILDCARDS}")
+        if any(r in eps for r in REDIRECTING_REGISTRIES):
             for h in DHI_REDIRECT_HOSTS:
                 if h not in eps:
-                    out.append(f"{name}: pulls dhi.io but does not allow the redirect target {h} (KD-021)")
+                    out.append(f"{name}: pulls from dhi.io or Docker Hub but does not allow the redirect target {h} (KD-021)")
         if name == "publish" and "ghcr.io:443" not in eps:
             out.append("publish: ghcr.io:443 is not allowed")
+        if name == "publish" and "pkg-containers.githubusercontent.com:443" not in eps:
+            out.append("publish: pkg-containers.githubusercontent.com:443 is not allowed")
     return out
 
 
@@ -1242,7 +1249,7 @@ class HardenRunnerEgress(unittest.TestCase):
         self.assertTrue(any("non-empty allowed-endpoints" in x for x in p), p)
 
     def test_mutation_missing_redirect_host_is_flagged(self):
-        for job in ("verify-bases", "build"):
+        for job in ("verify-bases", "build", "scan"):
             for h in DHI_REDIRECT_HOSTS:
                 p = self.mutate(job, lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace(h, "")}))
                 self.assertTrue(any(h in x and "KD-021" in x for x in p), (job, h, p))
@@ -1250,6 +1257,21 @@ class HardenRunnerEgress(unittest.TestCase):
     def test_mutation_publish_without_ghcr_is_flagged(self):
         p = self.mutate("publish", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace("ghcr.io:443", "")}))
         self.assertTrue(any("ghcr.io:443 is not allowed" in x for x in p), p)
+
+    def test_mutation_broad_wildcards_are_flagged(self):
+        for bad in ("*:443", "*.com:443", "*.blob.core.windows.net:443", "*.docker.io:443"):
+            p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"] + " " + bad}))
+            self.assertTrue(any("wildcard entry" in x and bad in x for x in p), (bad, p))
+
+    def test_mutation_publish_without_pkg_containers_is_flagged(self):
+        p = self.mutate("publish", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace("pkg-containers.githubusercontent.com:443", "")}))
+        self.assertTrue(any("pkg-containers.githubusercontent.com:443 is not allowed" in x for x in p), p)
+
+    def test_scan_pulls_from_docker_hub_so_the_redirect_rule_applies(self):
+        # Pin that the rule reaches scan: it lists registry-1.docker.io and therefore must list both redirect hosts.
+        for fn in self.FILES:
+            hr = next(s for s in self.load(fn)["jobs"]["scan"]["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
+            self.assertIn("registry-1.docker.io:443", hr["with"]["allowed-endpoints"].split(), fn)
 
     def test_mutation_bare_host_is_flagged(self):
         p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"] + " example.com"}))

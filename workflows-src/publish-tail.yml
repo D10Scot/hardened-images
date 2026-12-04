@@ -13,12 +13,13 @@
       subjects: ${{ steps.push.outputs.subjects }}
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs. ghcr.io and pkg-containers.githubusercontent.com: the registry push.
-      # *.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
-            *.blob.core.windows.net:443
+            productionresultssa*.blob.core.windows.net:443
             files.pythonhosted.org:443
             ghcr.io:443
             github.com:443

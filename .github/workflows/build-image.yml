@@ -116,13 +116,14 @@ jobs:
       final_diff_ids: ${{ steps.diffids.outputs.final_diff_ids }}
     steps:
       # Egress policy (KD-005). Observed in audit over 11 runs; dhi.io blobs redirect to CloudFront OR S3 (KD-021), so both.
-      # *.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
       # release-assets.githubusercontent.com: the cosign release download.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
-            *.blob.core.windows.net:443
+            productionresultssa*.blob.core.windows.net:443
             dhi.io:443
             docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
             files.pythonhosted.org:443
@@ -197,13 +198,14 @@ jobs:
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs, both architectures.
       # dhi.io blobs redirect to CloudFront OR S3 (KD-021), so both are allowed on every leg.
-      # *.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
       # Docker Hub hosts: the BuildKit and syntax images pulled by the daemon.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
-            *.blob.core.windows.net:443
+            productionresultssa*.blob.core.windows.net:443
             auth.docker.io:443
             dhi.io:443
             docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
@@ -293,7 +295,8 @@ jobs:
       archive_sha256: ${{ steps.d.outputs.archive_sha256 }}
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs.
-      # *.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
+      # The agent allows it implicitly; listed as insurance against a failed GitHub meta fetch, and narrowed so it is not any Azure account.
       # Docker Hub/S3/CloudFront/ghcr.io: tool images pulled by dockerd; mirror.gcr.io, check.trivy.dev: Trivy DB;
       # *.anchore.io: Grype DB; api.osv.dev: OSV-Scanner and the GHSA lookup; github.com: upstream fetch;
       # api.github.com: SARIF upload; proxy.golang.org, pypi.org, files.pythonhosted.org: tooling installs.
@@ -301,7 +304,7 @@ jobs:
         with:
           egress-policy: block
           allowed-endpoints: >
-            *.blob.core.windows.net:443
+            productionresultssa*.blob.core.windows.net:443
             api.github.com:443
             api.osv.dev:443
             auth.docker.io:443

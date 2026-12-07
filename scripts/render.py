@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,22 +93,22 @@ def compose_example(h: dict, image: str) -> str:
     L = ["services:", f"  {image}:", f"    image: ghcr.io/d10scot/{image}:latest"]
     if h.get("read_only"):
         L.append("    read_only: true")
-    L += [f'    user: "{h["user"]}"', "    cap_drop: [ALL]"]
+    L += [f"    user: {json.dumps(str(h['user']))}", "    cap_drop: [ALL]"]
     caps = [c["cap"] for c in h.get("cap_add") or []]
     if caps:
-        L.append("    cap_add: [" + ", ".join(caps) + "]")
+        L.append("    cap_add: [" + ", ".join(json.dumps(c) for c in caps) + "]")
     L += ["    security_opt:", '      - "no-new-privileges:true"']
     if tmpfs:
         L.append("    tmpfs:")
-        L += [f'      - "{x["path"]}:{x.get("options", "size=64m")}"' for x in tmpfs]
+        L += ["      - " + json.dumps(f"{x['path']}:{x.get('options', 'size=64m')}") for x in tmpfs]
     if vols:
         L.append("    volumes:")
-        L += [f'      - "{vol_name(image, x["path"])}:{x["path"]}"' for x in vols]
+        L += ["      - " + json.dumps(f"{vol_name(image, x['path'])}:{x['path']}") for x in vols]
     L.append("    ports:")
     L += [f'      - "127.0.0.1:{p}:{p}"' for p in h.get("ports") or []]
     if vols:
         L.append("volumes:")
-        L += [f"  {vol_name(image, x['path'])}:" for x in vols]
+        L += [f"  {json.dumps(vol_name(image, x['path']))}:" for x in vols]
     return "\n".join(L)
 
 
@@ -150,15 +152,23 @@ def check_pinned(sha: str, tag: str) -> None:
         raise Refusal("--sha", 0, why)
 
 
+def single_line(v: str) -> bool:
+    return bool(v.strip()) and len(v.splitlines()) == 1 and not any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in v)
+
+
+def validate_slug(flag: str, slug: str | None) -> None:
+    if slug is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
+        raise Refusal(flag, 0, f"{slug!r} is not OWNER/NAME")
+
+
 def validate_args(a: argparse.Namespace) -> None:
     for flag, val, pat in (("--image", a.image, r"[a-z0-9][a-z0-9-]*"), ("--sha", a.sha, r"[0-9a-f]{40}"), ("--tag", a.tag, r"v\d+\.\d+\.\d+"),
                            ("--upstream", a.upstream, r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"), ("--licence", a.licence, r"[A-Za-z0-9.+-]+")):
         if not re.fullmatch(pat, val):
             raise Refusal(flag, 0, f"{val!r} does not match {pat}")
-    if a.repo_slug and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", a.repo_slug):
-        raise Refusal("--repo-slug", 0, f"{a.repo_slug!r} is not OWNER/NAME")
+    validate_slug("--repo-slug", a.repo_slug)
     for flag, val in (("--mode-reason", a.mode_reason), ("--slsa-claim", a.slsa_claim), ("--upstream-assurance", a.upstream_assurance)):
-        if val is not None and (not val.strip() or "\n" in val):
+        if val is not None and not single_line(val):
             raise Refusal(flag, 0, "must be a non-empty single line")
 
 
@@ -171,7 +181,7 @@ def check_hardening(out: Path) -> dict:
     for n, line in enumerate(p.read_text(encoding="utf-8").split("\n"), 1):
         if "<FILL:" in line:
             raise Refusal("hardening.yaml", n, f"unfilled <FILL: marker: {line.strip()}")
-    c = check.Checker(out, None, dt.date(2026, 1, 1))
+    c = check.Checker(out, None, dt.date.today())
     c.c07()
     if c.findings:
         raise Refusal("hardening.yaml", 1, "C07 findings: " + "; ".join(f["message"] for f in c.findings))
@@ -188,10 +198,20 @@ def write(path: Path, text: str) -> None:
         f.write(text)
 
 
+def refuse_symlinks(out: Path, targets: list[Path]) -> None:
+    for path in [out, *targets]:
+        for q in [path, *path.parents]:
+            if q.is_symlink():
+                raise Refusal(str(q), 0, "is a symlink; refusing to write through it")
+            if q == out:
+                break
+
+
 def cmd_init(a: argparse.Namespace) -> None:
     out = Path(a.out)
     if (out / "hardening.yaml").exists():
         raise Refusal("hardening.yaml", 0, "hardening.yaml exists; init writes it only once")
+    refuse_symlinks(out, [out / "hardening.yaml"])
     write(out / "hardening.yaml", read_template("hardening.yaml"))
 
 
@@ -220,12 +240,14 @@ def cmd_repo(a: argparse.Namespace) -> None:
         if cls == "init" or (cls == "seed" and (out / rel).exists() and not a.force_seeds):
             continue
         planned.append((out / rel, substitute(rel, read_template(rel), subs)))
+    refuse_symlinks(out, [p for p, _ in planned])
     for path, text in planned:
         write(path, text)
 
 
 def cmd_verify(a: argparse.Namespace) -> None:
     validate_slug_image(a)
+    validate_slug("--repo-slug", a.repo_slug)
     sys.stdout.write(verify_text(a.image, a.repo_slug or f"D10Scot/{a.image}-hardened"))
 
 
@@ -260,6 +282,7 @@ def main() -> int:
             cmd_verify(a)
         else:
             validate_slug_image(a)
+            validate_slug("--repo-slug", a.repo_slug)
             print(hlib.verify_block(a.image, a.repo_slug or f"D10Scot/{a.image}-hardened"))
     except Refusal as e:
         print(e, file=sys.stderr)

@@ -26,8 +26,8 @@ ZEROS = "0" * 40
 REASON = "Upstream source is public and buildable; no higher mode exists. Fixture for the central pipeline."
 
 
-def args(out, sha=ZEROS, licence="MIT", extra=()):
-    return ["repo", "--out", str(out), "--image", "hardened-fixture", "--upstream", "traefik/whoami", "--sha", sha, "--tag", "v0.0.0",
+def args(out, sha=ZEROS, licence="MIT", extra=(), tag="v0.0.0"):
+    return ["repo", "--out", str(out), "--image", "hardened-fixture", "--upstream", "traefik/whoami", "--sha", sha, "--tag", tag,
             "--repo-slug", "D10Scot/hardened-images", "--licence", licence, "--mode-reason", REASON, *extra]
 
 
@@ -154,6 +154,24 @@ class Refusals(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertEqual(sorted(snapshot(tmp)), ["Dockerfile", "hardening.yaml"])
 
+    def test_any_line_break_or_control_char_in_a_value_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = seeded(Path(d) / "r")
+            for bad in ("a\rb", "a\x0bb", "a\x0cb", "a\x85b", "a\u2028b", "a\u2029b", "   "):
+                r = run_render(args(tmp)[:-1] + [bad])
+                self.assertEqual(r.returncode, 2, repr(bad))
+                self.assertIn("non-empty single line", r.stderr)
+            self.assertEqual(sorted(snapshot(tmp)), ["Dockerfile", "hardening.yaml"])
+
+    def test_repo_slug_validated_in_every_subcommand(self):
+        for sub in ("verify", "verify-block"):
+            r = run_render([sub, "--image", "app", "--repo-slug", "not a slug\n--x"])
+            self.assertEqual(r.returncode, 2, sub)
+            self.assertIn("render: --repo-slug:", r.stderr)
+            self.assertEqual(r.stdout, "")
+        r = run_render(["verify-block", "--image", "app", "--repo-slug", "O/n"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_mode_w_needs_upstream_assurance(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = seeded(Path(d) / "r")
@@ -189,6 +207,100 @@ class Refusals(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("C07", r.stderr)
             self.assertIn("is root", r.stderr)
+
+
+def git_root(d: Path) -> tuple[Path, str, str]:
+    """A private git checkout of scripts/ checker/ templates/ with v0.0.1 on commit 1 and v0.0.2 (annotated) on HEAD."""
+    root = private_root(d)
+    env = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+
+    def g(*a):
+        return subprocess.run(["git", "-C", str(root), *env, *a], capture_output=True, text=True, check=True).stdout.strip()
+    (root / ".gitignore").write_text("__pycache__/\n")
+    g("init", "-q", "-b", "main")
+    g("add", "-A")
+    g("commit", "-q", "-m", "one")
+    first = g("rev-parse", "HEAD")
+    g("tag", "-a", "v0.0.1", "-m", "one")
+    (root / "README.md").write_text("two\n")
+    g("add", "-A")
+    g("commit", "-q", "-m", "two")
+    g("tag", "-a", "v0.0.2", "-m", "two")
+    return root, first, g("rev-parse", "HEAD")
+
+
+class PinnedCheckout(unittest.TestCase):
+    def test_render_at_head_and_tag_succeeds(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _, head = git_root(Path(d))
+            tmp = seeded(Path(d) / "out")
+            r = run_render(args(tmp, sha=head, tag="v0.0.2"), root)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_tag_leg_wrong_tag_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _, head = git_root(Path(d))
+            tmp = seeded(Path(d) / "out")
+            r = run_render(args(tmp, sha=head, tag="v0.0.1"), root)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("render from a clean checkout", r.stderr)
+            r = run_render(args(tmp, sha=head, tag="v9.9.9"), root)
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(sorted(snapshot(tmp)), ["Dockerfile", "hardening.yaml"])
+
+    def test_head_leg_sha_that_is_not_head_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, first, _ = git_root(Path(d))
+            tmp = seeded(Path(d) / "out")
+            r = run_render(args(tmp, sha=first, tag="v0.0.1"), root)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("render from a clean checkout", r.stderr)
+
+    def test_clean_tree_leg_dirty_templates_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, _, head = git_root(Path(d))
+            with open(root / "templates/SECURITY.md", "a") as f:
+                f.write("edited\n")
+            tmp = seeded(Path(d) / "out")
+            r = run_render(args(tmp, sha=head, tag="v0.0.2"), root)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("render from a clean checkout", r.stderr)
+            self.assertEqual(sorted(snapshot(tmp)), ["Dockerfile", "hardening.yaml"])
+
+
+class Symlinks(unittest.TestCase):
+    def test_symlinked_target_refused_and_nothing_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = seeded(Path(d) / "out")
+            victim = Path(d) / "victim.txt"
+            victim.write_text("keep\n")
+            (tmp / "renovate.json").symlink_to(victim)
+            r = run_render(args(tmp))
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("is a symlink", r.stderr)
+            self.assertEqual(victim.read_text(), "keep\n")
+            self.assertFalse((tmp / "SECURITY.md").exists())
+
+    def test_symlinked_parent_dir_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = seeded(Path(d) / "out")
+            elsewhere = Path(d) / "elsewhere"
+            elsewhere.mkdir()
+            (tmp / "docs").symlink_to(elsewhere)
+            r = run_render(args(tmp))
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("is a symlink", r.stderr)
+            self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_init_refuses_a_symlinked_hardening_yaml(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "out"
+            out.mkdir()
+            target = Path(d) / "t.yaml"
+            (out / "hardening.yaml").symlink_to(target)
+            r = run_render(["init", "--out", str(out)])
+            self.assertEqual(r.returncode, 2)
+            self.assertFalse(target.exists())
 
 
 class Seeds(unittest.TestCase):
@@ -280,6 +392,14 @@ class Examples(unittest.TestCase):
         self.assertEqual(svc["ports"], ["127.0.0.1:8080:8080", "127.0.0.1:9090:9090"])
         self.assertEqual(sorted(c["volumes"]), ["app-config", "app-data-db"])
 
+    def test_compose_example_scalars_are_json_quoted(self):
+        h = {"user": "1:1", "read_only": True, "ports": [8080], "cap_add": [{"cap": "A: b", "reason": "x"}],
+             "writable": [{"path": "/a b", "type": "tmpfs", "options": 'size=1m,x="y"'}, {"path": "/v # c", "type": "volume", "reason": "x"}]}
+        svc = yaml.safe_load(render.compose_example(h, "app"))
+        self.assertEqual(svc["services"]["app"]["cap_add"], ["A: b"])
+        self.assertEqual(svc["services"]["app"]["tmpfs"], ['/a b:size=1m,x="y"'])
+        self.assertEqual(svc["services"]["app"]["volumes"], ["app-v # c:/v # c"])
+
     def test_compose_example_omits_what_is_absent(self):
         svc = yaml.safe_load(render.compose_example({"user": "1:1", "read_only": False, "ports": [8080]}, "app"))
         self.assertEqual(sorted(svc["services"]["app"]), ["cap_drop", "image", "ports", "security_opt", "user"])
@@ -324,6 +444,7 @@ class TemplateCallersMatchStandard(unittest.TestCase):
         self.assertEqual((d["on"]["pull_request"], d["on"]["push"]), (None, {"branches": ["main"]}))
         j = d["jobs"]["lint"]
         self.assertEqual(j["permissions"], {"contents": "read"})
+        self.assertEqual(j["uses"].split("  #")[0], "D10Scot/hardened-images/.github/workflows/lint-image.yml@" + "a" * 40)
         self.assertNotIn("with", j)
         self.assertNotIn("secrets", j)
 
@@ -334,6 +455,7 @@ class TemplateCallersMatchStandard(unittest.TestCase):
         self.assertIn("workflow_dispatch", d["on"])
         j = d["jobs"]["rescan"]
         self.assertEqual(j["permissions"], {"contents": "read", "packages": "read", "issues": "write"})
+        self.assertEqual(j["uses"], "D10Scot/hardened-images/.github/workflows/rescan-image.yml@" + "a" * 40)
         self.assertEqual(j["with"], {"image": "app"})
         self.assertNotIn("secrets", j)
 
@@ -344,8 +466,8 @@ class OnboardingRuleset(unittest.TestCase):
     @staticmethod
     def body() -> dict:
         t = (ROOT / "ONBOARDING.md").read_text()
-        m = re.search(r"### Ruleset\n\n```json\n(.*?)\n```", t, re.S)
-        assert m, "no ```json block under '### Ruleset' in ONBOARDING.md"
+        m = re.search(r"### Ruleset\n\n```bash\n.*?<<'JSON'\n(.*?)\nJSON\n```", t, re.S)
+        assert m, "no <<'JSON' heredoc under '### Ruleset' in ONBOARDING.md"
         return json.loads(m.group(1))
 
     def c12(self, ruleset: dict) -> list[str]:

@@ -44,10 +44,11 @@ gh api repos/D10Scot/${A}-hardened --jq '{allow_auto_merge,allow_squash_merge,al
 ```
 
 ```
-{"allow_auto_merge":true,"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false,"delete_branch_on_merge":true,"ss":"enabled","pp":"enabled"}
+{"allow_auto_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false,"allow_squash_merge":true,"delete_branch_on_merge":true,"pp":"enabled","ss":"enabled"}
 ```
 
 ```bash
+A=<app>
 gh api repos/D10Scot/${A}-hardened/actions/permissions/workflow
 # {"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}
 gh api repos/D10Scot/${A}-hardened/private-vulnerability-reporting
@@ -76,6 +77,7 @@ settings, GitHub Apps, `d10scot-fleet-conformance`, Configure, Repository access
 GHCR name collision (owner; needs `gh auth refresh -s read:packages`):
 
 ```bash
+A=<app>
 gh api orgs/D10Scot/packages/container/${A}
 ```
 
@@ -92,23 +94,25 @@ gh api repos/D10Scot/${A}-hardened/rulesets --jq '.[].id' | xargs -I{} gh api re
 ```
 
 ```
-{"name":"main-protection","enforcement":"active","bypass_actors":[],"checks":["pr / result@15368","lint / result@15368"],"types":["deletion","non_fast_forward","required_linear_history","pull_request","required_status_checks"]}
+{"bypass_actors":[],"checks":["pr / result@15368","lint / result@15368"],"enforcement":"active","name":"main-protection","types":["deletion","non_fast_forward","required_linear_history","pull_request","required_status_checks"]}
 ```
 
-Create (new repositories), with `gh api -X POST repos/D10Scot/${A}-hardened/rulesets --input - <<'JSON'` and this body:
+Create (new repositories). The body matches the live ruleset of an existing stub (read 2026-12-07, including `required_reviewers` and `require_extra_approval_for_unattributed_changes`):
 
 ### Ruleset
 
-```json
+```bash
+A=<app>
+gh api -X POST repos/D10Scot/${A}-hardened/rulesets --input - <<'JSON'
 {"name":"main-protection","target":"branch","enforcement":"active","bypass_actors":[],
  "conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},
  "rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_linear_history"},
-  {"type":"pull_request","parameters":{"required_approving_review_count":0,"dismiss_stale_reviews_on_push":true,"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":true,"allowed_merge_methods":["squash"]}},
+  {"type":"pull_request","parameters":{"required_approving_review_count":0,"dismiss_stale_reviews_on_push":true,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":true,"require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["squash"]}},
   {"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"do_not_enforce_on_create":false,"required_status_checks":[{"context":"pr / result","integration_id":15368},{"context":"lint / result","integration_id":15368}]}}]}
+JSON
 ```
 
-End the command with a line containing only `JSON`. The check names follow STANDARD 16 (`<caller job> / <called
-job>`) and are PROVISIONAL until step 5 reads them from a real pull request.
+The check names follow STANDARD 16 (`<caller job> / <called job>`) and are PROVISIONAL until step 5 reads them from a real pull request.
 
 ## Step 4 Fill the templates (agent)
 
@@ -136,6 +140,10 @@ git clone https://github.com/D10Scot/${A}-hardened "$W/${A}-hardened"
    placeholder; a refused render writes nothing):
 
 ```bash
+A=<app>
+W=<your workspace dir>
+T=v0.1.0   # pending owner decision
+SHA=<commit sha of $T, resolved in the first block>
 "$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/scripts/render.py" repo --out "$W/${A}-hardened" --image ${A} --upstream <o>/<r> --sha $SHA --tag $T --licence <SPDX of the stub LICENSE> --mode-reason "<step 1 text>"
 ```
 
@@ -146,6 +154,9 @@ SLSA, known-defects, ignore files, LICENSE) are never overwritten unless `--forc
 4. Check:
 
 ```bash
+A=<app>
+W=<your workspace dir>
+T=v0.1.0   # pending owner decision
 GH_TOKEN=$(gh auth token) "$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/checker/check.py" --repo "$W/${A}-hardened" --online
 ```
 
@@ -163,6 +174,8 @@ git -C "$W/${A}-hardened" add -A
 Write the commit message to a file, then commit in a separate call:
 
 ```bash
+A=<app>
+W=<your workspace dir>
 git -C "$W/${A}-hardened" commit -F "$W/${A}-commit-msg.txt"
 git -C "$W/${A}-hardened" push -u origin onboard/initial
 gh pr create --repo D10Scot/${A}-hardened --base main --fill
@@ -174,6 +187,7 @@ ruleset and a central PR changes STANDARD 12.2 and the `check.py` C12 default. F
 record the names (C1 sample) in the central repository through a docs PR. Owner merges:
 
 ```bash
+A=<app>
 gh pr merge <n> --repo D10Scot/${A}-hardened --squash --auto
 ```
 
@@ -193,6 +207,7 @@ Expected: `main / result` success, and the step "Assert the central checkout ide
 Owner: make the package public at `https://github.com/orgs/D10Scot/packages/container/<app>/settings`. Readback:
 
 ```bash
+A=<app>
 gh api orgs/D10Scot/packages/container/${A} --jq '{visibility,repo:.repository.full_name}'
 # {"visibility":"public","repo":"D10Scot/<app>-hardened"}
 docker logout ghcr.io
@@ -214,6 +229,7 @@ then record the SAN, issuer, source repository and ref, and runner environment. 
 Rescan and fleet:
 
 ```bash
+A=<app>
 gh label create cve --repo D10Scot/${A}-hardened --color B60205 --description "Fixable HIGH/CRITICAL from the weekly rescan"
 gh workflow run rescan.yml --repo D10Scot/${A}-hardened
 gh workflow run fleet.yml --repo D10Scot/hardened-images
@@ -240,6 +256,7 @@ Install the Mend Renovate app on the repository and supply the DHI credentials (
 lookup failures until that is resolved (KD-026).
 
 ```bash
+A=<app>
 gh issue list --repo D10Scot/${A}-hardened --search "Dependency Dashboard in:title"
 ```
 

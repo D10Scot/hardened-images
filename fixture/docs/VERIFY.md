@@ -2,6 +2,14 @@
 
 The signer is the central reusable workflow, called from this repository's `main` branch.
 
+Expected identity (what the commands below check):
+
+- Certificate SAN: `https://github.com/D10Scot/hardened-images/.github/workflows/publish-image.yml@<40-hex commit>`, the central commit pinned in `.github/workflows/build.yml` when the digest was built.
+- Issuer: `https://token.actions.githubusercontent.com`
+- Source repository: `D10Scot/hardened-images`
+- Source ref: `refs/heads/main`
+- Runner: GitHub-hosted (`--deny-self-hosted-runners`)
+
 ```bash
 IMAGE=ghcr.io/d10scot/hardened-fixture
 DIGEST=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)

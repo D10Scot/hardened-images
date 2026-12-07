@@ -79,7 +79,7 @@ D10Scot/hardened-images            (central, public)
   keys/dhi.pub                          DHI public key, committed, hash pinned in the workflow
   renovate/image.json                   shared Renovate preset
   templates/                            canonical caller workflows and docs skeletons
-  STANDARD.md  PLAN.md  docs/known-defects.md  SECURITY.md  README.md
+  STANDARD.md  PLAN.md  ONBOARDING.md  docs/known-defects.md  SECURITY.md  README.md
 
 D10Scot/<app>-hardened              (one per image, public)
   Dockerfile  hardening.yaml  renovate.json  .trivyignore.yaml  .grype.yaml
@@ -702,7 +702,7 @@ Configured but unobserved: no image repo runs Renovate yet (KD-009).
 | `.github/workflows/rescan.yml` | Canonical: `schedule` + `workflow_dispatch`, `permissions: {}`. The job grants `contents: read`, `packages: read`, `issues: write` and passes no secrets. |
 | `.trivyignore.yaml`, `.grype.yaml` | Section 7.1. Always present. |
 | `docs/SLSA.md` | Section 8.4. |
-| `docs/VERIFY.md` | The section 8.3 commands with `<app>` substituted, the expected signer identity stated in words, and the DHI base verification command for consumers who want to go one level down. |
+| `docs/VERIFY.md` | The section 8.3 commands with `<app>` substituted, the expected signer identity stated in words, and the DHI base verification command for consumers who want to go one level down. Rendered by `scripts/render-verify.sh <app>`. |
 | `docs/known-defects.md` | A table of verified defects with columns `ID`, `Defect`, `Evidence (file:line or run URL)`, `Impact`, `Status`, `Since`. It starts with an "Upstream defects carried" section and a "Deviations from STANDARD.md" section (these deviations must match `hardening.yaml` `exceptions`). |
 | `SECURITY.md` | Private reporting through GitHub security advisories (as in docker-ansible), supported tags, the rebuild cadence, and a pointer to `docs/VERIFY.md`. |
 | `README.md` | Must contain all of the following. The first screen shows the mode, the SLSA claim exactly as in `docs/SLSA.md`, and the image reference. It includes a compose and `docker run` example generated from `hardening.yaml` (read-only, tmpfs, cap_drop, `no-new-privileges`, user). It has a section on how patches arrive (section 10) and a link to the upstream project and licence. |

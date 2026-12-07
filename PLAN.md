@@ -261,6 +261,7 @@ secret contract.
 app by `scripts/render-verify.sh <app>`), `docs/known-defects.md`, `SECURITY.md`,
 `README.md`, `hardening.yaml`, `.trivyignore.yaml`, `.grype.yaml` and `renovate.json`.
 Rendering the templates for the fixture must give a C01–C11 clean result.
+`templates/hardening.yaml` is an init skeleton written once by `render.py init`.
 
 **D2. Write `ONBOARDING.md`**, the per-image checklist:
 

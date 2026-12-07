@@ -1515,7 +1515,7 @@ def _step(doc, job, name_part):
     return next(s for s in doc["jobs"][job]["steps"] if name_part in s.get("name", ""))
 
 
-def _tool_env(tmp: Path, stubs: dict[str, str], real=("bash", "jq", "id", "mkdir", "cut", "cat", "sort", "tr")) -> dict[str, str]:
+def _tool_env(tmp: Path, stubs: dict[str, str], real=("bash", "jq", "id", "mkdir", "cut", "cat", "sort", "tr", "timeout")) -> dict[str, str]:
     """Allowlisted environment: PATH holds only the stubs and the named real tools (never the ambient PATH)."""
     bindir = tmp / "bin"
     bindir.mkdir()
@@ -1557,6 +1557,7 @@ exit 0
 """
 COSIGN_STUB = r"""
 echo "cosign $*" >> "$STUB_LOG"
+[ -z "${COSIGN_HANG:-}" ] || exec "$(command -v sleep || echo /bin/sleep)" 30
 case "$*" in *"${COSIGN_FAIL_ON:-NEVERMATCH}"*) exit 1;; esac
 exit 0
 """
@@ -1650,6 +1651,24 @@ class SkipPublishWiring(unittest.TestCase):
         for name, (env, expect) in cases.items():
             r, outs, log, _ = self.run_publish(matrix=self.ROW, **env)
             self.assert_not_skipped(name, log, r, outs, **expect)
+            # A refusal must lead to a normal publish, never to a failed job: with no platform to import the publish completes.
+            r, outs, log, _ = self.run_publish(matrix="[]", **env)
+            self.assertEqual(r.returncode, 0, f"{name}: a refused gate must publish, got rc {r.returncode}: {r.stderr[-200:]}")
+            self.assertEqual(outs.get("published"), "true", f"{name}: a refused gate must publish, not skip")
+            self.assertIn("index create", log, f"{name}: a refused gate must reach the registry write")
+
+    def test_a_hanging_cosign_counts_as_a_failed_verification_and_publishes(self):
+        r, outs, log, _ = self.run_publish(matrix=self.ROW, COSIGN_HANG="1", COSIGN_TIMEOUT="1")
+        self.assertNotEqual(outs.get("published"), "false", "a hung cosign must not skip")
+        self.assertIn("cosign verify", log)
+        r, outs, log, _ = self.run_publish(matrix="[]", COSIGN_HANG="1", COSIGN_TIMEOUT="1")
+        self.assertEqual(r.returncode, 0, r.stderr[-200:])
+        self.assertEqual(outs.get("published"), "true")
+
+    def test_gate_bounds_every_cosign_call_with_a_timeout(self):
+        s = _step(self.PUBLISH, "publish", PUSH_STEP)["run"]
+        self.assertIn('timeout "${COSIGN_TIMEOUT:-60}" cosign', s)
+        self.assertEqual(s.count("cosign \"$sub\""), 1, "the only cosign invocation is the bounded one")
 
     def test_changed_fingerprint_publishes_even_when_latest_is_fully_verifiable(self):
         r, outs, log, _ = self.run_publish(matrix=self.ROW, fp="F2", have_fp="F1")
@@ -1664,6 +1683,7 @@ class SkipPublishWiring(unittest.TestCase):
         step = next(s for s in self.PUBLISH["jobs"]["publish"]["steps"] if str(s.get("uses", "")).startswith("sigstore/cosign-installer@"))
         self.assertEqual(step["if"], "${{ github.event_name == 'push' }}")
         self.assertEqual(step["with"]["cosign-release"], "v3.1.4")
+        self.assertIs(step.get("continue-on-error"), True, "a failed cosign install must lead to publishing, not to a failed job")
         r, outs, log, _ = self.run_publish(event="schedule", fp="F1", have_fp="F1")
         self.assertNotIn("cosign", log)
         self.assertEqual(outs.get("published"), "true")

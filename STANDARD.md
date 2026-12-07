@@ -159,7 +159,9 @@ are equal, and `latest` and the `<version>` tag are one digest, and the index an
 `refs/heads/main` or a commit, certificate repository equal to the caller) plus verified provenance (and SPDX and CycloneDX
 attestations on the platforms), all read by the one digest `latest` had when checked, it pushes nothing, reports `published=false` with a `skipped_reason`, and the
 `attest` job is skipped. The annotation alone is only a claim: any workflow in the image repo with package write
-can set it, and a failed `attest` leaves an unsigned `latest`; the verification closes both. A missing fingerprint, tag or annotation, a read error, or any
+can set it, and a failed `attest` leaves an unsigned `latest`; the verification closes both. It does not stop a
+package writer from retagging `latest` and `<version>` to an older, genuinely signed index with the same inputs
+fingerprint (same inputs, older OS packages): pushes then keep skipping until the weekly rebuild. A missing fingerprint, tag or annotation, a read error, or any
 other event (`schedule`, `workflow_dispatch`) publishes as before, so the weekly rebuild
 of section 11 is unaffected. A publish writes the annotations
 `io.github.d10scot.inputs-fingerprint` and `org.opencontainers.image.revision` (the

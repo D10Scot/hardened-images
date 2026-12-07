@@ -4,7 +4,7 @@ name: publish-image
 # Do not edit by hand; central CI fails if this file differs from the generated one.
 #
 # Reusable workflow (STANDARD 4): the same verify -> build -> scan -> smoke graph as build-image.yml,
-# then publish (push the exact scanned archives) and attest (cosign + provenance + SBOMs). This file is
+# then publish (push the exact scanned archives; a push with unchanged inputs publishes nothing) and attest (cosign + provenance + SBOMs). This file is
 # the SIGNER: its job_workflow_ref is the identity consumers verify. Pushes, schedules and dispatches on
 # main call it; the publish condition is evaluated here, where the caller cannot forge it.
 
@@ -31,13 +31,13 @@ on:
         required: true
     outputs:
       index-digest:
-        description: sha256 of the published multi-arch index, empty when not published
+        description: sha256 of the published multi-arch index, empty when not published (including a push skipped for unchanged inputs)
         value: ${{ jobs.publish.outputs.index_digest }}
       platform-digests:
         description: JSON object of platform to manifest digest (always set)
         value: ${{ jobs.scan.outputs.platform_digests }}
       published:
-        description: '"true" or "false"'
+        description: '"true" or "false"; "false" also for a push skipped because the inputs fingerprint equals the one annotated on the published latest'
         value: ${{ jobs.publish.outputs.published }}
       image-ref:
         description: ghcr.io/d10scot/<image>@<index-digest> when published

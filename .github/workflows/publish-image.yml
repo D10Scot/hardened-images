@@ -4,7 +4,7 @@ name: publish-image
 # Do not edit by hand; central CI fails if this file differs from the generated one.
 #
 # Reusable workflow (STANDARD 4): the same verify -> build -> scan -> smoke graph as build-image.yml,
-# then publish (push the exact scanned archives) and attest (cosign + provenance + SBOMs). This file is
+# then publish (push the exact scanned archives; a push with unchanged inputs publishes nothing) and attest (cosign + provenance + SBOMs). This file is
 # the SIGNER: its job_workflow_ref is the identity consumers verify. Pushes, schedules and dispatches on
 # main call it; the publish condition is evaluated here, where the caller cannot forge it.
 
@@ -31,13 +31,13 @@ on:
         required: true
     outputs:
       index-digest:
-        description: sha256 of the published multi-arch index, empty when not published
+        description: sha256 of the published multi-arch index, empty when not published (including a push skipped for unchanged inputs)
         value: ${{ jobs.publish.outputs.index_digest }}
       platform-digests:
         description: JSON object of platform to manifest digest (always set)
         value: ${{ jobs.scan.outputs.platform_digests }}
       published:
-        description: '"true" or "false"'
+        description: '"true" or "false"; "false" also for a push skipped because the inputs fingerprint equals the one annotated on the published latest'
         value: ${{ jobs.publish.outputs.published }}
       image-ref:
         description: ghcr.io/d10scot/<image>@<index-digest> when published
@@ -79,6 +79,7 @@ jobs:
       syntax: ${{ steps.r.outputs.syntax }}
       final_base: ${{ steps.r.outputs.final_base }}
       remote_adds: ${{ steps.r.outputs.remote_adds }}
+      inputs_fingerprint: ${{ steps.r.outputs.inputs_fingerprint }}
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
@@ -577,6 +578,7 @@ jobs:
       published: ${{ steps.push.outputs.published }}
       index_digest: ${{ steps.push.outputs.index_digest }}
       image_ref: ${{ steps.push.outputs.image_ref }}
+      skipped_reason: ${{ steps.push.outputs.skipped_reason }}
       subjects: ${{ steps.push.outputs.subjects }}
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs. ghcr.io and pkg-containers.githubusercontent.com: the registry push.
@@ -592,7 +594,9 @@ jobs:
             github.com:443
             pkg-containers.githubusercontent.com:443
             pypi.org:443
+            release-assets.githubusercontent.com:443
             results-receiver.actions.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
       - name: Assert the central checkout identity (T7)
         env:
           WF_REPO: ${{ job.workflow_repository }}
@@ -606,6 +610,16 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: central
           persist-credentials: false
+      # cosign is used only by the skip gate below (push events). release-assets.githubusercontent.com (the release
+      # download) and tuf-repo-cdn.sigstore.dev (cosign's trust root) are the hosts verify-fixture's audit log shows
+      # (run 47917357755, `endpoint called` lines of the cosign, curl and gh processes). Not yet seen under block.
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        if: ${{ github.event_name == 'push' }}
+        # A failed install (for example a host missing from the egress list) must not stop a publish: with no cosign
+        # on PATH every gate verification fails and the push publishes.
+        continue-on-error: true
+        with:
+          cosign-release: v3.1.4
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           pattern: image-*
@@ -624,6 +638,8 @@ jobs:
           TAGS: ${{ needs.resolve.outputs.tags }}
           VERSION: ${{ needs.resolve.outputs.version }}
           SHORT_TAG: ${{ needs.resolve.outputs.short_tag }}
+          FINGERPRINT: ${{ needs.resolve.outputs.inputs_fingerprint }}
+          EVENT: ${{ github.event_name }}
           WANT_DIGESTS: ${{ needs.scan.outputs.platform_digests }}
           WANT_SHA: ${{ needs.scan.outputs.archive_sha256 }}
         run: |
@@ -632,6 +648,73 @@ jobs:
           mkdir -p "$RUNNER_TEMP/regctl-home"
           regctl() { docker run --rm -i -v "$RUNNER_TEMP/regctl-home:/home/regctl" -v "$PWD/art:/art:ro" -e HOME=/home/regctl --user "$(id -u):$(id -g)" "$REGCTL_IMAGE" "$@"; }
           printf '%s' "$GH_TOKEN" | regctl registry login ghcr.io -u "$GITHUB_ACTOR" --pass-stdin
+          # Skip a push whose inputs are unchanged (STANDARD 4.1, KD-024), BEFORE anything is imported or tagged.
+          # Push events only: schedule and workflow_dispatch always publish. The annotation is only a claim: anyone
+          # with package write on this repo can set it, and a failed attest leaves an unsigned latest. So before
+          # skipping, latest must be the version tag's digest, have our signature, provenance and SBOMs on the index
+          # and on every platform digest, with the signer identity of this workflow. Every uncertainty publishes.
+          # One verification of one digest with this workflow's signer identity. The SAN accepts publish-image.yml at
+          # refs/heads/main (a same-repo call) or at a 40-hex central commit (a cross-repo call, and a latest signed by an
+          # OLDER central commit is legitimate); the caller's ref must be refs/heads/main and the caller repository this
+          # one. cosign takes one trigger per flag, so the three triggers that may publish are tried in turn.
+          # Each call is bounded (a timeout counts as a failed verification, so the push publishes).
+          cfg="$RUNNER_TEMP/docker-cfg"
+          cosign_id() {
+            local sub=$1 ref=$2 trig; shift 2
+            for trig in push schedule workflow_dispatch; do
+              DOCKER_CONFIG="$cfg" timeout "${COSIGN_TIMEOUT:-60}" cosign "$sub" "$ref" "$@" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@(refs/heads/main|[0-9a-f]{40})$' \
+                --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+                --certificate-github-workflow-ref refs/heads/main \
+                --certificate-github-workflow-trigger "$trig" >/dev/null 2>&1 && return 0
+            done
+            return 1
+          }
+          # $1 is the digest of latest, resolved ONCE by the caller; every read below is by that digest, never by the tag.
+          verified_latest() {
+            local lat=$1 ver rows have want d dg types need t full line
+            ver=$(regctl image digest "$REPO:$VERSION") || return 1
+            [ -n "$lat" ] && [ "$lat" = "$ver" ] || return 1
+            rows=$(regctl manifest get "$REPO@$lat" --format '{{range .Manifests}}{{.Digest}} {{.Platform}}{{"\n"}}{{end}}') || return 1
+            have=$(while read -r _ p; do echo "$p"; done <<<"$rows" | sort | tr '\n' ' ')
+            want=$(jq -r '.[].platform' <<<"$MATRIX" | sort | tr '\n' ' ')
+            [ -n "$have" ] && [ "$have" = "$want" ] || return 1
+            mkdir -p "$cfg"
+            printf '%s' "$GH_TOKEN" | DOCKER_CONFIG="$cfg" docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null || return 1
+            for d in "$lat" $(while read -r dg _; do echo "$dg"; done <<<"$rows"); do
+              cosign_id verify "$REPO@$d" || { echo "cosign verify failed for $d"; return 1; }
+              # The referrer list is caller-writable, so it only names the exact predicate types to ask for; each one
+              # is then verified cryptographically (cosign matches the type inside the signed statement).
+              types=$(regctl artifact list "$REPO@$d" --format '{{range .Descriptors}}{{index .Annotations "dev.sigstore.bundle.predicateType"}}{{"\n"}}{{end}}') || return 1
+              need=("https://slsa.dev/provenance")
+              [ "$d" = "$lat" ] || need+=("https://spdx.dev/Document" "https://cyclonedx.org/bom")
+              for t in "${need[@]}"; do
+                full=
+                while IFS= read -r line; do [[ "$line" == "$t"* ]] && { full=$line; break; }; done <<<"$types"
+                [ -n "$full" ] || { echo "no $t attestation on $d"; return 1; }
+                cosign_id verify-attestation "$REPO@$d" --type "$full" || { echo "verify-attestation $full failed for $d"; return 1; }
+              done
+            done
+          }
+          if [ "$EVENT" = push ] && [ -n "$FINGERPRINT" ]; then
+            lat=$(regctl image digest "$REPO:latest" 2>/dev/null || true)
+            have_fp=; rev=
+            if [ -n "$lat" ]; then
+              have_fp=$(regctl manifest get "$REPO@$lat" --format '{{index .Annotations "io.github.d10scot.inputs-fingerprint"}}' 2>/dev/null || true)
+              rev=$(regctl manifest get "$REPO@$lat" --format '{{index .Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)
+            fi
+            if [ -n "$have_fp" ] && [ "$have_fp" = "$FINGERPRINT" ] && [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+              if verified_latest "$lat"; then
+                reason="inputs unchanged since $rev"
+                { echo "published=false"; echo "skipped_reason=$reason"; echo "index_digest="; echo "image_ref="; echo "subjects=[]"; } >> "$GITHUB_OUTPUT"
+                echo "::notice::publish skipped: $reason (inputs fingerprint $FINGERPRINT)"
+                { echo "### Publish skipped"; echo "- $reason"; echo "- inputs fingerprint of this push: \`$FINGERPRINT\`"; echo "- inputs fingerprint on \`$REPO@$lat\`: \`$have_fp\`"; echo "- \`latest\` and \`$VERSION\` are \`$lat\`; signature, provenance and SBOM attestations verified on the index and every platform"; } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              echo "::notice::inputs fingerprint matches latest but latest is not verifiably ours and complete; publishing"
+            fi
+          fi
           refs=(); subjects='[]'
           for row in $(jq -c '.[]' <<<"$MATRIX"); do
             plat=$(jq -r .platform <<<"$row"); arch=$(jq -r .arch <<<"$row")
@@ -648,7 +731,9 @@ jobs:
             subjects=$(jq -c --arg p "$plat" --arg a "$arch" --arg d "$got_d" '. + [{kind:"platform",platform:$p,arch:$a,digest:$d}]' <<<"$subjects")
           done
           prev=$(regctl image digest "$REPO:latest" 2>/dev/null || true)
-          regctl index create "$REPO:$VERSION" "${refs[@]}"
+          annots=(--annotation "org.opencontainers.image.revision=$GITHUB_SHA")
+          [ -z "$FINGERPRINT" ] || annots+=(--annotation "io.github.d10scot.inputs-fingerprint=$FINGERPRINT")
+          regctl index create "$REPO:$VERSION" "${refs[@]}" "${annots[@]}"
           idx=$(regctl image digest "$REPO:$VERSION")
           for t in $(jq -r '.[]' <<<"$TAGS"); do
             [ "$t" = "$VERSION" ] && continue
@@ -656,12 +741,14 @@ jobs:
             regctl image copy "$REPO@$idx" "$REPO:$t"
           done
           subjects=$(jq -c --arg d "$idx" '. + [{kind:"index",platform:"",arch:"index",digest:$d}]' <<<"$subjects")
-          { echo "published=true"; echo "index_digest=$idx"; echo "image_ref=$REPO@$idx"; echo "subjects=$subjects"; } >> "$GITHUB_OUTPUT"
+          { echo "published=true"; echo "skipped_reason="; echo "index_digest=$idx"; echo "image_ref=$REPO@$idx"; echo "subjects=$subjects"; } >> "$GITHUB_OUTPUT"
           if [ -z "$prev" ]; then repro="no previous latest to compare"; elif [ "$prev" = "$idx" ]; then repro="MATCH: rebuild reproduced the published index digest"; else repro="MISMATCH: previous latest $prev, new $idx (reproducibility is measured, not gated)"; fi
           { echo "### Published"; echo "- index: \`$REPO@$idx\`"; echo "- platforms: \`$(jq -c . <<<"$subjects")\`"; echo "- reproducibility: $repro"; } >> "$GITHUB_STEP_SUMMARY"
 
   attest:
     needs: [resolve, publish]
+    # Nothing to sign when publish skipped an unchanged push (it reports published=false).
+    if: ${{ needs.publish.outputs.published == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -672,7 +759,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.publish.outputs.subjects) }}
+        # The placeholder row only keeps the matrix non-empty when attest is skipped; the job `if` never lets it run.
+        include: ${{ fromJSON(needs.publish.outputs.published == 'true' && needs.publish.outputs.subjects || '[{"kind":"none"}]') }}
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
@@ -757,12 +845,13 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - name: Every job succeeded (publish may be skipped only when the publish condition is false)
+      - name: Every job succeeded (publish may be skipped only when the publish condition is false; attest also when publish skipped unchanged inputs)
         env:
           NEEDS: ${{ toJSON(needs) }}
           SHOULD_PUBLISH: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[]|"\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq -r --arg sp "$SHOULD_PUBLISH" '[to_entries[] | select(.value.result != "success") | select((((.key == "publish" or .key == "attest") and .value.result == "skipped" and $sp == "false")) | not) | .key] | join(",")')
+          # attest may be skipped when publish itself succeeded and reported published=false WITH a reason.
+          bad=$(echo "$NEEDS" | jq -r --arg sp "$SHOULD_PUBLISH" '(.publish.result == "success" and .publish.outputs.published == "false" and ((.publish.outputs.skipped_reason // "") != "")) as $nopub | [to_entries[] | select(.value.result != "success") | select((((.key == "publish" or .key == "attest") and .value.result == "skipped" and $sp == "false") or (.key == "attest" and .value.result == "skipped" and $nopub)) | not) | .key] | join(",")')
           [ -z "$bad" ] || { echo "::error::not successful: $bad"; exit 1; }
           [ "$SHOULD_PUBLISH" = "true" ] || echo "::notice::publish skipped: not a push/schedule/dispatch on refs/heads/main"

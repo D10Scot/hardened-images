@@ -131,8 +131,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ghcr.io/d10scot/hardened-fixture
           DIGEST: ${{ needs.fixture-publish.outputs.index-digest }}
+          PUBLISHED: ${{ needs.fixture-publish.outputs.published }}
         run: |
           set -euo pipefail
+          if [ "$PUBLISHED" = false ]; then
+            # fixture-publish skipped this push because its inputs are unchanged (KD-024): prove that the image
+            # currently published as latest still verifies, with the same checks as below.
+            DIGEST=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')
+            echo "publish skipped (unchanged inputs); verifying the current latest: $DIGEST"
+          fi
           [ -n "$DIGEST" ] || { echo "::error::no published digest"; exit 1; }
           # Identity of a same-repo call. This job's fixture calls ./.github/workflows/publish-image.yml in the SAME
           # repository, so the certificate SAN ends `@refs/heads/main` (the caller's ref). A consumer in another

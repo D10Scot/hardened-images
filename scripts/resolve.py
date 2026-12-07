@@ -83,10 +83,12 @@ def main() -> None:
 
     hpath = Path(a.context) / "hardening.yaml"
     h = yaml.safe_load(hpath.read_text()) or {}
-    egress = [e["host"] for e in (h.get("egress") or {}).get("build", []) or []]
-    for host in egress:
-        if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", host):
-            die(f"invalid egress host {host!r}")
+    entries = (h.get("egress") or {}).get("build") or []
+    hosts = [e.get("host") if isinstance(e, dict) else None for e in entries]
+    for host in hosts:
+        if not hlib.valid_egress_host(host):
+            die(f"invalid egress.build host {host!r}: need a lower-case DNS name with at least one dot, no wildcard, scheme, port or IP literal")
+    egress = sorted(set(hosts))
     mode = h.get("mode")
     if mode not in ("S", "R", "W"):
         die("hardening.yaml mode must be S, R or W")
@@ -108,7 +110,7 @@ def main() -> None:
         "non_dhi_bases": json.dumps([b for b in bases if b["registry"] != "dhi.io"]),
         "platforms": ",".join(platforms),
         "matrix": json.dumps([{"platform": p, "runner": RUNNERS[p], "arch": p.split("/")[1]} for p in platforms]),
-        "egress_build": json.dumps(egress),
+        "build_egress": " ".join(f"{x}:443" for x in egress),
         "mode": mode,
         "bases": json.dumps(bases),
         "syntax": df.syntax,

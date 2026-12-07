@@ -72,7 +72,7 @@ jobs:
       non_dhi_bases: ${{ steps.r.outputs.non_dhi_bases }}
       matrix: ${{ steps.r.outputs.matrix }}
       platforms: ${{ steps.r.outputs.platforms }}
-      egress_build: ${{ steps.r.outputs.egress_build }}
+      build_egress: ${{ steps.r.outputs.build_egress }}
       mode: ${{ steps.r.outputs.mode }}
       source_date_epoch: ${{ steps.sde.outputs.epoch }}
       bases: ${{ steps.r.outputs.bases }}
@@ -213,7 +213,16 @@ jobs:
       # dhi.io blobs redirect to CloudFront OR S3 (KD-021), so both are allowed on every leg.
       # productionresultssa*.blob.core.windows.net: Actions artifact storage, host varies (productionresultssaNN).
       # The agent allows it implicitly; listed as insurance against a future agent change (it is in the agent's hardcoded list, not the meta fetch), and narrowed so it is not any Azure account.
-      # Docker Hub hosts: the BuildKit and syntax images pulled by the daemon.
+      # Docker Hub hosts (auth.docker.io, registry-1.docker.io): the BuildKit and syntax images pulled by the daemon.
+      # files.pythonhosted.org, pypi.org: the hash-locked checker venv (`Python env` step).
+      # results-receiver.actions.githubusercontent.com: upload-artifact.
+      # Baseline = what the central steps need for any app (KD-023). Nothing app-specific is listed here: no language
+      # hosts. github.com:443 stays as insurance for the two `actions/checkout` steps: agent-oss v0.18.1 hardcodes only
+      # *.actions.githubusercontent.com, codeload.github.com, actions-results-receiver-production.githubapp.com and
+      # productionresultssa*.blob.core.windows.net (`addImplicitEndpoints`); github.com itself comes from the StepSecurity
+      # meta fetch, and when that fetch fails the agent continues with the hardcoded list only (KD-005 caveat 3).
+      # The Dockerfile's own clone is still the image repo's to declare. Hosts the app's build fetches come from hardening.yaml egress.build,
+      # validated and sorted by resolve (build_egress); they are appended on the last line and only ever reach this `with:` input.
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: block
@@ -225,10 +234,10 @@ jobs:
             files.pythonhosted.org:443
             github.com:443
             production.cloudfront.docker.com:443
-            proxy.golang.org:443
             pypi.org:443
             registry-1.docker.io:443
             results-receiver.actions.githubusercontent.com:443
+            ${{ needs.resolve.outputs.build_egress }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: src

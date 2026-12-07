@@ -299,6 +299,8 @@ class Checker:
         for e in (h.get("egress") or {}).get("build") or []:
             if not (isinstance(e, dict) and e.get("host") and e.get("reason")):
                 self.add("C07", f, 1, f"egress.build entry needs host and reason: {e}")
+            elif not hlib.valid_egress_host(e["host"]):
+                self.add("C07", f, 1, f"egress.build host {e['host']!r} is not a lower-case DNS name with a dot (no wildcard, scheme, port or IP literal)")
         for b in h.get("build_bases") or []:
             if not (isinstance(b, dict) and b.get("image") and b.get("verify") in ("cosign-keyless", "gh-attestation", "none")):
                 self.add("C07", f, 1, f"build_bases entry needs image and verify cosign-keyless|gh-attestation|none: {b}")

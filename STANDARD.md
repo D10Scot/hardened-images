@@ -213,8 +213,9 @@ Workflow-level `permissions: {}`. Every job starts with
   `proxy.golang.org`. The baseline is fixed in the central workflow and holds only what
   the central steps need for any app: Docker Hub and dhi.io with their redirect hosts,
   PyPI for the hash-locked checker venv, and the Actions artifact and results hosts. It
-  names no language host and not `github.com`; an upstream `git clone` or module download
-  is the image repo's to declare. `resolve` validates every declared host (lower-case DNS
+  names no language host; an upstream `git clone` or module download is the image repo's to
+  declare. It lists `github.com` only as insurance for the two checkout steps, because the
+  agent's hardcoded implicit list lacks it (KD-005 caveat 3). `resolve` validates every declared host (lower-case DNS
   name with at least one dot, no wildcard, scheme, port or IP literal, at most 253
   characters; anything else fails the run), de-duplicates and sorts them, and emits them as
   the `build_egress` output (`host:443`, space separated). `build` splices that output into

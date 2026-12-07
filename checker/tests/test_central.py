@@ -1221,7 +1221,7 @@ EGRESS_JOBS = ("verify-bases", "build", "scan", "publish")
 ALLOWED_WILDCARDS = ("productionresultssa*.blob.core.windows.net:443",)
 REDIRECTING_REGISTRIES = ("dhi.io:443", "registry-1.docker.io:443")  # both answer blob GETs with a CloudFront or S3 redirect
 BUILD_EGRESS_EXPR = "${{ needs.resolve.outputs.build_egress }}"
-APP_SPECIFIC_HOSTS = ("proxy.golang.org", "sum.golang.org", "github.com", "registry.npmjs.org", "crates.io", "static.crates.io", "index.crates.io")
+APP_SPECIFIC_HOSTS = ("proxy.golang.org", "sum.golang.org", "registry.npmjs.org", "crates.io", "static.crates.io", "index.crates.io")
 DHI_REDIRECT_HOSTS = ("production.cloudfront.docker.com:443", "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443")
 
 
@@ -1358,6 +1358,14 @@ class HardenRunnerEgress(unittest.TestCase):
                 self.assertNotIn(h, raw, f"{fn}: {h} must come from hardening.yaml, not the baseline")
             self.assertIn("build_egress", jobs["resolve"]["outputs"], fn)
 
+    def test_the_expression_appears_once_in_the_whole_file_inside_the_build_harden_runner_input(self):
+        for fn in self.FILES:
+            text = (WF / fn).read_text()
+            self.assertEqual(text.count("needs.resolve.outputs.build_egress"), 1, f"{fn}: the declared hosts may be referenced only once")
+            jobs = self.load(fn)["jobs"]
+            hr = next(s for s in jobs["build"]["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
+            self.assertIn("needs.resolve.outputs.build_egress", hr["with"]["allowed-endpoints"], fn)
+
     def test_the_expression_never_reaches_a_run_script(self):
         # Template injection: the declared hosts are caller-controlled, so they may only feed a `with:` input.
         for fn in self.FILES:
@@ -1365,13 +1373,14 @@ class HardenRunnerEgress(unittest.TestCase):
                 for s in job.get("steps", []):
                     self.assertNotIn("build_egress", str(s.get("run", "")), f"{fn}:{name}")
                     self.assertNotIn("build_egress", str(s.get("env", "")), f"{fn}:{name}")
+                self.assertNotIn("build_egress", str(job.get("env", "")), f"{fn}:{name} job-level env")
 
     def test_mutation_dropping_the_expression_is_flagged(self):
         p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace(BUILD_EGRESS_EXPR, "")}))
         self.assertTrue(any("build_egress" in x and "exactly once" in x for x in p), p)
 
     def test_mutation_language_host_back_in_the_baseline_is_flagged(self):
-        for h in ("proxy.golang.org", "github.com"):
+        for h in ("proxy.golang.org", "registry.npmjs.org"):
             p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"] + f" {h}:443"}))
             self.assertTrue(any(h in x and "app-specific" in x for x in p), (h, p))
 

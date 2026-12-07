@@ -1,7 +1,8 @@
 # Skeleton written once by `scripts/render.py init`. Replace every marker of the form angle-bracket FILL colon;
 # `render.py repo` refuses while any remain. Key order and meaning: STANDARD 9.2.
 # egress.build is the build job's egress allowlist beyond the central baseline (STANDARD 7): list every host the build fetches from,
-# including github.com when the Dockerfile clones from it. Each host is a lower-case DNS name with a dot, no wildcard, scheme or port.
+# for example a package registry. github.com, codeload.github.com, *.github.com, ghcr.io and *.actions.githubusercontent.com are reachable
+# anyway; declaring github.com for a clone is hygiene. Each host is a lower-case DNS name with a dot, no wildcard, scheme or port.
 mode: S
 user: "65532:65532"
 read_only: true

@@ -30,10 +30,15 @@ docker buildx imagetools inspect dhi.io/${A}:latest
 
 Exists: a manifest list is printed. Absent: `not found` or `unauthorized`.
 
-Build egress: every host the build fetches from (the upstream clone, a package registry such as npm or NuGet) is
-declared in `hardening.yaml` `egress.build` with a reason (KD-023). The build runs under `block` with the central
-baseline plus those hosts, so an undeclared host fails the build with `domain not allowed: <host>` in the harden-runner
-log; add it to `egress.build` and rerun. Ready now: forward-auth, unpackerr, and traefik if Mode S.
+Build egress: every host the build fetches from (a package registry such as npm or NuGet) is declared in
+`hardening.yaml` `egress.build` with a reason (KD-023). The build runs under `block` with the central baseline plus those
+hosts, so an undeclared host fails the build with `domain not allowed: <host>` in the harden-runner log; add it to
+`egress.build` and rerun. `github.com`, `codeload.github.com`, `*.github.com`, `ghcr.io` and `*.actions.githubusercontent.com`
+are reachable anyway (declaring `github.com` for the upstream clone is hygiene). Build-stage bases from other registries
+(quay.io, mcr.microsoft.com, gcr.io and their CDN redirect hosts) and remote `ADD https://...` URLs (and their redirect
+targets, for example GitHub release assets on `objects.githubusercontent.com` or `release-assets.githubusercontent.com`) must
+be declared too. Current limitation: a non-DHI base also needs `verify-bases`' own allowlist to name its registry, which is
+central and fixed, so such a base fails there until the central list is extended. Ready now: forward-auth, unpackerr, and traefik if Mode S.
 
 ## Step 2 Repository, settings, secrets (owner)
 

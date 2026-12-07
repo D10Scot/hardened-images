@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 # A declared build-egress host (hardening.yaml egress.build, STANDARD 7): lower-case DNS labels, at least one dot,
 # an alphabetic TLD (so an IP literal never matches), no wildcard, scheme, port or path, at most 253 characters.
+# Punycode TLDs (xn--...) are rejected because the TLD is letters only: an accepted false negative (KD-023).
 EGRESS_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
 

@@ -365,6 +365,8 @@ def run_resolve(dockerfile_text: str, hardening: str | None = None) -> subproces
         ctx = Path(d) / "c"
         shutil.copytree(ROOT / "fixture", ctx)
         (ctx / "Dockerfile").write_text(dockerfile_text)
+        if hardening is not None:
+            (ctx / "hardening.yaml").write_text(hardening)
         return subprocess.run(
             [sys.executable, "-I", str(ROOT / "scripts/resolve.py"), "--image", "x", "--context", "c", "--dockerfile", "c/Dockerfile", "--platforms", "linux/amd64", "--sha", "0" * 40],
             capture_output=True, text=True, cwd=d,
@@ -1163,10 +1165,63 @@ class OsvGate(unittest.TestCase):
         self.assertEqual(len(log.strip().splitlines()), 2)
 
 
+# ---------------------------------------------------------------- declared build egress (KD-023)
+def hardening_with_hosts(hosts: list) -> str:
+    h = yaml.safe_load((ROOT / "fixture/hardening.yaml").read_text())
+    h["egress"] = {"build": [{"host": x, "reason": "test"} for x in hosts]}
+    return yaml.safe_dump(h)
+
+
+def build_egress_of(r: subprocess.CompletedProcess) -> str:
+    m = re.search(r"^build_egress=(.*)$", r.stdout, re.M)
+    assert m, r.stdout
+    return m.group(1)
+
+
+class ResolveBuildEgress(unittest.TestCase):
+    def resolve(self, hosts):
+        return run_resolve(FIX, hardening_with_hosts(hosts))
+
+    def test_fixture_declares_the_two_hosts_the_build_needs(self):
+        r = run_resolve(FIX)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(build_egress_of(r), "github.com:443 proxy.golang.org:443")
+
+    def test_good_hosts_are_sorted_deduplicated_and_get_port_443(self):
+        r = self.resolve(["registry.npmjs.org", "a-b.example.co.uk", "registry.npmjs.org", "x1.io"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(build_egress_of(r), "a-b.example.co.uk:443 registry.npmjs.org:443 x1.io:443")
+
+    def test_empty_list_gives_an_empty_value(self):
+        r = self.resolve([])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(build_egress_of(r), "")
+
+    def test_bad_hosts_fail_the_run(self):
+        long_label = "a" * 64 + ".com"
+        long_name = ".".join(["a" * 60] * 5) + ".com"
+        for bad in ("*.golang.org", "*", "proxy.golang.org:443", "https://proxy.golang.org", "proxy.golang.org/x", "10.0.0.1",
+                    "1.2.3.4.5", "Proxy.Golang.org", "localhost", "a..b.com", ".a.com", "a.com.", "-a.example.com", "a-.example.com",
+                    "a b.com", "a.com b.com", "a.c", "a.c0m", "ex_ample.com", "", " ", "a.com\nb.com", long_label, long_name):
+            r = self.resolve([bad])
+            self.assertEqual(r.returncode, 1, f"{bad!r}: resolve accepted it; stdout: {r.stdout[-200:]}")
+            self.assertIn("invalid egress.build host", r.stderr, repr(bad))
+
+    def test_non_string_and_malformed_entries_fail_the_run(self):
+        for entry in (None, 5, ["a.com"], {"reason": "no host"}, {"host": 5}):
+            h = yaml.safe_load((ROOT / "fixture/hardening.yaml").read_text())
+            h["egress"] = {"build": [entry]}
+            r = run_resolve(FIX, yaml.safe_dump(h))
+            self.assertEqual(r.returncode, 1, f"{entry!r}: resolve accepted it; stdout: {r.stdout[-200:]}")
+            self.assertIn("invalid egress.build host", r.stderr, repr(entry))
+
+
 # ---------------------------------------------------------------- harden-runner egress (PLAN C6, KD-005)
 EGRESS_JOBS = ("verify-bases", "build", "scan", "publish")
 ALLOWED_WILDCARDS = ("productionresultssa*.blob.core.windows.net:443",)
 REDIRECTING_REGISTRIES = ("dhi.io:443", "registry-1.docker.io:443")  # both answer blob GETs with a CloudFront or S3 redirect
+BUILD_EGRESS_EXPR = "${{ needs.resolve.outputs.build_egress }}"
+APP_SPECIFIC_HOSTS = ("proxy.golang.org", "sum.golang.org", "github.com", "registry.npmjs.org", "crates.io", "static.crates.io", "index.crates.io")
 DHI_REDIRECT_HOSTS = ("production.cloudfront.docker.com:443", "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443")
 
 
@@ -1182,7 +1237,15 @@ def egress_problems(wf: dict) -> list[str]:
             out.append(f"{name}: expected exactly one harden-runner step, found {len(hr)}")
             continue
         w = hr[0].get("with") or {}
-        eps = str(w.get("allowed-endpoints", "")).split()
+        raw = str(w.get("allowed-endpoints", ""))
+        if name == "build":
+            # KD-023: the build list is the central baseline plus the declared hosts, spliced in by one expression.
+            if raw.count(BUILD_EGRESS_EXPR) != 1:
+                out.append(f"build: allowed-endpoints must contain {BUILD_EGRESS_EXPR} exactly once (KD-023)")
+            raw = raw.replace(BUILD_EGRESS_EXPR, "")
+        elif "${{" in raw:
+            out.append(f"{name}: allowed-endpoints must not use an expression")
+        eps = raw.split()
         if w.get("egress-policy") != "block":
             out.append(f"{name}: egress-policy is {w.get('egress-policy')!r}, expected block")
         if not eps:
@@ -1196,6 +1259,10 @@ def egress_problems(wf: dict) -> list[str]:
             for h in DHI_REDIRECT_HOSTS:
                 if h not in eps:
                     out.append(f"{name}: pulls from dhi.io or Docker Hub but does not allow the redirect target {h} (KD-021)")
+        if name == "build":
+            for e in eps:
+                if e.split(":")[0] in APP_SPECIFIC_HOSTS:
+                    out.append(f"build: baseline lists {e}, an app-specific host; declare it in hardening.yaml egress.build (KD-023)")
         if name == "publish" and "ghcr.io:443" not in eps:
             out.append("publish: ghcr.io:443 is not allowed")
         if name == "publish" and "pkg-containers.githubusercontent.com:443" not in eps:
@@ -1280,6 +1347,37 @@ class HardenRunnerEgress(unittest.TestCase):
         for fn in self.FILES:
             hr = next(s for s in self.load(fn)["jobs"]["scan"]["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
             self.assertIn("registry-1.docker.io:443", hr["with"]["allowed-endpoints"].split(), fn)
+
+    def test_build_baseline_is_central_and_declared_hosts_are_spliced_in(self):
+        for fn in self.FILES:
+            jobs = self.load(fn)["jobs"]
+            hr = next(s for s in jobs["build"]["steps"] if str(s.get("uses", "")).startswith("step-security/harden-runner@"))
+            raw = hr["with"]["allowed-endpoints"]
+            self.assertEqual(raw.count(BUILD_EGRESS_EXPR), 1, fn)
+            for h in APP_SPECIFIC_HOSTS:
+                self.assertNotIn(h, raw, f"{fn}: {h} must come from hardening.yaml, not the baseline")
+            self.assertIn("build_egress", jobs["resolve"]["outputs"], fn)
+
+    def test_the_expression_never_reaches_a_run_script(self):
+        # Template injection: the declared hosts are caller-controlled, so they may only feed a `with:` input.
+        for fn in self.FILES:
+            for name, job in self.load(fn)["jobs"].items():
+                for s in job.get("steps", []):
+                    self.assertNotIn("build_egress", str(s.get("run", "")), f"{fn}:{name}")
+                    self.assertNotIn("build_egress", str(s.get("env", "")), f"{fn}:{name}")
+
+    def test_mutation_dropping_the_expression_is_flagged(self):
+        p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace(BUILD_EGRESS_EXPR, "")}))
+        self.assertTrue(any("build_egress" in x and "exactly once" in x for x in p), p)
+
+    def test_mutation_language_host_back_in_the_baseline_is_flagged(self):
+        for h in ("proxy.golang.org", "github.com"):
+            p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"] + f" {h}:443"}))
+            self.assertTrue(any(h in x and "app-specific" in x for x in p), (h, p))
+
+    def test_mutation_expression_on_another_job_is_flagged(self):
+        p = self.mutate("scan", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"] + " " + BUILD_EGRESS_EXPR}))
+        self.assertTrue(any("must not use an expression" in x for x in p), p)
 
     def test_mutation_bare_host_is_flagged(self):
         p = self.mutate("build", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"] + " example.com"}))

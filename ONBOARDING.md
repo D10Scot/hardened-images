@@ -30,9 +30,10 @@ docker buildx imagetools inspect dhi.io/${A}:latest
 
 Exists: a manifest list is printed. Absent: `not found` or `unauthorized`.
 
-Gate (KD-023): if the build fetches from any host other than `github.com` or `proxy.golang.org` (npm, NuGet and
-so on), stop until KD-023 is fixed. The build allowlist is the central baseline; declared `egress.build` hosts
-are checked but not yet applied. Ready now: forward-auth, unpackerr, and traefik if Mode S.
+Build egress: every host the build fetches from (the upstream clone, a package registry such as npm or NuGet) is
+declared in `hardening.yaml` `egress.build` with a reason (KD-023). The build runs under `block` with the central
+baseline plus those hosts, so an undeclared host fails the build with `domain not allowed: <host>` in the harden-runner
+log; add it to `egress.build` and rerun. Ready now: forward-auth, unpackerr, and traefik if Mode S.
 
 ## Step 2 Repository, settings, secrets (owner)
 

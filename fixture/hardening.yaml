@@ -15,6 +15,5 @@ egress:
   build:
     - {host: github.com, reason: "git clone of the upstream tag (commit verified against APP_COMMIT)"}
     - {host: proxy.golang.org, reason: "go module download (go.sum verified, GOFLAGS=-mod=readonly)"}
-    - {host: sum.golang.org, reason: "Go checksum database"}
 build_bases: []
 exceptions: []

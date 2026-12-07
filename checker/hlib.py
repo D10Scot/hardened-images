@@ -12,6 +12,15 @@ import json
 import re
 from dataclasses import dataclass, field
 
+# A declared build-egress host (hardening.yaml egress.build, STANDARD 7): lower-case DNS labels, at least one dot,
+# an alphabetic TLD (so an IP literal never matches), no wildcard, scheme, port or path, at most 253 characters.
+EGRESS_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+
+def valid_egress_host(host: object) -> bool:
+    return isinstance(host, str) and len(host) <= 253 and EGRESS_HOST_RE.fullmatch(host) is not None
+
+
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 SYNTAX_RE = re.compile(r"docker/dockerfile:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
 # Dockerfile instruction keywords (BuildKit parser dispatch table). Anything else is unsupported.

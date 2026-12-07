@@ -17,24 +17,19 @@ import hlib
 
 ANNOTATION = "io.github.d10scot.inputs-fingerprint"
 
-# Fixed central list (STANDARD 4.1 forbids a caller input for this). Single-name and `docs/` patterns match at any
-# depth, so an image repo that keeps its image under `<context>/` is treated like one that does not. `.github/*`
-# entries are anchored at the repo root. `.gitattributes` (changes checkout bytes) and workflow files are NOT here.
-IGNORABLE_NAMES = frozenset({"CODEOWNERS", ".gitignore", ".editorconfig", "renovate.json"})
-IGNORABLE_PATHS = frozenset({".github/CODEOWNERS", ".github/renovate.json", ".github/renovate.json5"})
+# Fixed central list (STANDARD 4.1 forbids a caller input for this). Only `**/*.md` matches at any depth; every other
+# entry is anchored at the repo root, as listed. `.gitattributes` (changes checkout bytes) and workflow files are NOT here.
+IGNORABLE_PATHS = frozenset({"CODEOWNERS", ".github/CODEOWNERS", ".gitignore", ".editorconfig", "renovate.json", ".github/renovate.json", ".github/renovate.json5"})
 
 
 def is_ignorable(path: str) -> bool:
     """True when the path is on the central ignore list (before the build-consumption safety rule)."""
-    parts = path.split("/")
-    base = parts[-1]
     return (
-        base.endswith(".md")
-        or "docs" in parts[:-1]
-        or base == "LICENSE" or base.startswith("LICENSE.") or base.startswith("COPYING")
+        path.endswith(".md")
+        or path.startswith("docs/")
+        or path == "LICENSE" or path.startswith("LICENSE.") or path.startswith("COPYING")
         or path.startswith(".github/ISSUE_TEMPLATE/")
         or path.startswith(".github/PULL_REQUEST_TEMPLATE")
-        or base in IGNORABLE_NAMES
         or path in IGNORABLE_PATHS
     )
 
@@ -91,13 +86,27 @@ def in_context(path: str, context: str) -> str | None:
     return path[len(ctx) + 1:] if path.startswith(ctx + "/") else None
 
 
-def fingerprint(entries: list[tuple[str, str, str]], context: str, df: hlib.Dockerfile) -> str:
+# Context-relative files the central jobs read themselves (grep of build-image.yml: hardening.yaml, .trivyignore.yaml,
+# .grype.yaml, tests/smoke.sh; BuildKit reads .dockerignore). They always count, whatever the ignore list says.
+CONTEXT_READ = (".dockerignore", "hardening.yaml", ".trivyignore.yaml", ".grype.yaml", "tests/smoke.sh")
+
+
+def protected_paths(context: str, dockerfile: str) -> set[str]:
+    ctx = posixpath.normpath(context)
+    pre = "" if ctx == "." else ctx + "/"
+    return {posixpath.normpath(dockerfile), posixpath.normpath(dockerfile) + ".dockerignore", *(pre + n for n in CONTEXT_READ)}
+
+
+def fingerprint(entries: list[tuple[str, str, str]], context: str, df: hlib.Dockerfile, dockerfile: str) -> str:
     """entries are (mode, blob sha, path) as printed by `git ls-tree -r`. Returns the hex sha256."""
+    keep = protected_paths(context, dockerfile)
+    # A tracked symlink inside the context can make a COPY source reach files the path matcher does not see.
+    symlinked = any(mode == "120000" and in_context(path, context) is not None for mode, _, path in entries)
     lines = []
     for mode, sha, path in entries:
-        if is_ignorable(path):
+        if is_ignorable(path) and path not in keep:
             rel = in_context(path, context)
-            if rel is None or not consumed_by_build(df, rel):
+            if rel is None or not (symlinked or consumed_by_build(df, rel)):
                 continue
         lines.append(f"{mode} {sha} {path}")
     return hashlib.sha256(("\n".join(sorted(lines)) + "\n").encode()).hexdigest()

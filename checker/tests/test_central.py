@@ -1294,8 +1294,8 @@ def fp_entries(extra: dict[str, str] | None = None, mode: dict[str, str] | None 
     return [((mode or {}).get(path, "100644"), sha, path) for path, sha in files.items()]
 
 
-def fp_of(entries, df_text=DF_COPY_FROM, context="."):
-    return fp_mod.fingerprint(entries, context, hlib_mod.parse_dockerfile(df_text))
+def fp_of(entries, df_text=DF_COPY_FROM, context=".", dockerfile=None):
+    return fp_mod.fingerprint(entries, context, hlib_mod.parse_dockerfile(df_text), dockerfile or (f"{context}/Dockerfile" if context != "." else "Dockerfile"))
 
 
 class InputsFingerprint(unittest.TestCase):
@@ -1390,10 +1390,49 @@ class InputsFingerprint(unittest.TestCase):
 
     def test_fixture_docs_are_ignorable_against_the_real_fixture_dockerfile(self):
         text = (ROOT / "fixture/Dockerfile").read_text()
-        keep = ("Dockerfile", "hardening.yaml")
         ent = [("100644", "aa", f"fixture/{n}") for n in ("Dockerfile", "hardening.yaml", "LICENSE", "README.md", "SECURITY.md", "docs/SLSA.md", "renovate.json")]
-        ent2 = [(m, s if p.split("/", 1)[1] in keep else "bb", p) for m, s, p in ent]
-        self.assertEqual(fp_of(ent, text, context="fixture"), fp_of(ent2, text, context="fixture"))
+
+        def with_changed(name):
+            return [(m, "bb" if p == f"fixture/{name}" else s, p) for m, s, p in ent]
+
+        for name in ("README.md", "SECURITY.md", "docs/SLSA.md"):
+            self.assertEqual(fp_of(ent, text, context="fixture"), fp_of(with_changed(name), text, context="fixture"), name)
+        # Only `**/*.md` is ignorable at depth; root-anchored entries such as LICENSE and renovate.json are not, below the root.
+        for name in ("LICENSE", "renovate.json", "hardening.yaml"):
+            self.assertNotEqual(fp_of(ent, text, context="fixture"), fp_of(with_changed(name), text, context="fixture"), name)
+
+    def test_files_the_central_jobs_read_are_never_ignorable_even_when_the_context_is_docs(self):
+        # With context=docs/ every file under it matches the `docs/**` ignore entry; the tool-read ones must still count.
+        base = [("100644", "x", p) for p in ("docs/Dockerfile", "docs/hardening.yaml", "docs/.trivyignore.yaml", "docs/.grype.yaml", "docs/.dockerignore", "docs/tests/smoke.sh", "docs/note.txt")]
+        ref = fp_of(base, context="docs")
+        for name in ("hardening.yaml", ".trivyignore.yaml", ".grype.yaml", ".dockerignore", "tests/smoke.sh", "Dockerfile"):
+            ch = [(m, "y" if p == f"docs/{name}" else s, p) for m, s, p in base]
+            self.assertNotEqual(ref, fp_of(ch, context="docs"), name)
+        ch = [(m, "y" if p == "docs/note.txt" else s, p) for m, s, p in base]
+        self.assertEqual(ref, fp_of(ch, context="docs"), "an unread file under docs/ stays ignorable")
+
+    def test_dockerfile_named_md_or_under_docs_and_its_dockerignore_are_included(self):
+        df = BASE + "\nUSER 1\n"
+        for dockerfile in ("docs/Dockerfile", "BUILD.md", "sub/Dockerfile.md"):
+            a = [("100644", "x", dockerfile), ("100644", "x", dockerfile + ".dockerignore")]
+            self.assertNotEqual(fp_of(a, df, dockerfile=dockerfile), fp_of([("100644", "y", dockerfile), a[1]], df, dockerfile=dockerfile), dockerfile)
+            self.assertNotEqual(fp_of(a, df, dockerfile=dockerfile), fp_of([a[0], ("100644", "y", dockerfile + ".dockerignore")], df, dockerfile=dockerfile), dockerfile + ".dockerignore")
+
+    def test_symlink_in_context_makes_every_context_file_count(self):
+        df = BASE + "\nCOPY src/ /app\n"
+        ent = fp_entries({"src/link": "l"}, mode={"src/link": "120000"})
+        ent2 = fp_entries({"src/link": "l", "docs/a.md": "a2", "README.md": "r2"}, mode={"src/link": "120000"})
+        self.assertNotEqual(fp_of(ent, df), fp_of(ent2, df), "a symlink may point at any in-context file")
+        # a symlink outside the context does not matter
+        out = fp_entries({"other/link": "l"}, mode={"other/link": "120000"})
+        out2 = fp_entries({"other/link": "l", "docs/a.md": "a2"}, mode={"other/link": "120000"})
+        self.assertEqual(fp_of(out, df, context="src"), fp_of(out2, df, context="src"))
+
+    def test_root_anchored_entries_do_not_match_in_subdirectories(self):
+        base = fp_of(fp_entries())
+        for path in ("sub/LICENSE", "sub/CODEOWNERS", "sub/.gitignore", "sub/.editorconfig", "sub/renovate.json", "sub/docs/a.txt", "x/.github/CODEOWNERS", "sub/COPYING"):
+            self.assertNotEqual(base, fp_of(fp_entries({path: "x"})), path)
+        self.assertEqual(base, fp_of(fp_entries({"sub/deep/note.md": "x"})), "**/*.md is any depth")
 
     def test_tree_entries_reads_git_ls_tree(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1477,7 +1516,7 @@ BASH = shutil.which("bash")
 class SkipPublishWiring(unittest.TestCase):
     PUBLISH = yaml.safe_load((WF / "publish-image.yml").read_text())
 
-    def run_publish(self, *, event="push", fp="F1", have_fp="F1", rev="abc1234", no_latest=False, script=None):
+    def run_publish(self, *, event="push", fp="F1", have_fp="F1", rev="abc1234", no_latest=False, script=None, matrix="[]"):
         script = script or _step(self.PUBLISH, "publish", PUSH_STEP)["run"]
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
@@ -1487,7 +1526,7 @@ class SkipPublishWiring(unittest.TestCase):
             for f in (out, summ, log):
                 f.write_text("")
             env.update(GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(summ), STUB_LOG=str(log), RUNNER_TEMP=str(tmp), GITHUB_ACTOR="a", GITHUB_SHA="c" * 40,
-                       GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", REGCTL_IMAGE="fake:regctl", GH_TOKEN="t", IMAGE="img", MATRIX="[]",
+                       GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", REGCTL_IMAGE="fake:regctl", GH_TOKEN="t", IMAGE="img", MATRIX=matrix,
                        TAGS='["1.0","1.0-abc1234","latest"]', VERSION="1.0", SHORT_TAG="1.0-abc1234", WANT_DIGESTS="{}", WANT_SHA="{}",
                        FINGERPRINT=fp, EVENT=event, FAKE_FP=have_fp, FAKE_REV=rev)
             if no_latest:
@@ -1496,8 +1535,11 @@ class SkipPublishWiring(unittest.TestCase):
             outs = dict(l.split("=", 1) for l in out.read_text().splitlines() if "=" in l)
             return r, outs, log.read_text(), summ.read_text()
 
+    # One platform row whose archive does not exist: reaching the import loop would fail the step (sha256sum of a missing file).
+    ROW = '[{"platform":"linux/amd64","runner":"r","arch":"amd64"}]'
+
     def test_push_with_unchanged_fingerprint_publishes_nothing(self):
-        r, outs, log, summ = self.run_publish()
+        r, outs, log, summ = self.run_publish(matrix=self.ROW)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(outs["published"], "false")
         self.assertEqual(outs["skipped_reason"], "inputs unchanged since abc1234")
@@ -1507,6 +1549,14 @@ class SkipPublishWiring(unittest.TestCase):
         self.assertEqual(summ.count("F1"), 2, "step summary names both fingerprints")
         for forbidden in ("index create", "image copy", "image import"):
             self.assertNotIn(forbidden, log, f"skip path wrote to the registry: {forbidden}")
+
+    def test_mutation_skip_check_after_the_import_loop_is_caught(self):
+        s = _step(self.PUBLISH, "publish", PUSH_STEP)["run"]
+        a, b = s.index("# Skip a push whose inputs"), s.index("refs=(); subjects='[]'")
+        late = s[:a] + s[b:]
+        late = late.replace('prev=$(regctl image digest "$REPO:latest"', s[a:b] + 'prev=$(regctl image digest "$REPO:latest"', 1)
+        r, _, _, _ = self.run_publish(matrix=self.ROW, script=late)
+        self.assertNotEqual(r.returncode, 0, "mutation sanity: a skip check placed after the import loop reaches the loop, which tags tmp-* images")
 
     def test_push_with_changed_fingerprint_publishes_with_both_annotations(self):
         r, outs, log, _ = self.run_publish(fp="F2", have_fp="F1")
@@ -1549,7 +1599,7 @@ class SkipPublishWiring(unittest.TestCase):
 
     def test_attest_is_gated_on_published_and_the_matrix_survives_a_skip(self):
         att = self.PUBLISH["jobs"]["attest"]
-        self.assertEqual(att["if"], "${{ needs.publish.outputs.published == 'true' }}")
+        self.assertEqual(att.get("if"), "${{ needs.publish.outputs.published == 'true' }}")
         inc = att["strategy"]["matrix"]["include"]
         self.assertIn("needs.publish.outputs.published == 'true' && needs.publish.outputs.subjects", inc)
         self.assertIn("'[{\"kind\":\"none\"}]'", inc)

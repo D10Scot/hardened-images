@@ -94,7 +94,7 @@ def main() -> None:
     # Content fingerprint of the repo's inputs (STANDARD 4.1). Any failure yields an empty value, which `publish`
     # never treats as "unchanged": fail toward publishing.
     try:
-        fp = fingerprint.fingerprint(fingerprint.tree_entries(Path(".")), a.context, df)
+        fp = fingerprint.fingerprint(fingerprint.tree_entries(Path(".")), a.context, df, a.dockerfile)
     except (subprocess.CalledProcessError, OSError, ValueError) as e:
         print(f"resolve: warning: no inputs fingerprint ({type(e).__name__}); publish will not be skipped", file=sys.stderr)
         fp = ""

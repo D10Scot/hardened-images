@@ -143,12 +143,14 @@ lines of `git ls-tree -r HEAD`, leaving out files that cannot change the image: 
 `docs/**`, `LICENSE`, `LICENSE.*`, `COPYING*`, `.github/ISSUE_TEMPLATE/**`,
 `.github/PULL_REQUEST_TEMPLATE*`, `CODEOWNERS`, `.github/CODEOWNERS`, `.gitignore`,
 `.editorconfig`, `renovate.json`, `.github/renovate.json` and `.github/renovate.json5`
-(the list is fixed centrally, not an input; single names and `docs/` match at any depth).
+(the list is fixed centrally, not an input; only `**/*.md` matches at any depth, the rest are repo-root paths).
 `.gitattributes` and workflow files are never ignored. An ignorable path inside the build
 context that the build can read is **not** ignored: a `COPY` or `ADD` without `--from`
 whose source is `.`, a directory holding it, the path or a glob matching it, or any
 `RUN --mount=type=bind` without `from=`, brings every ignorable context file it can reach
-back into the fingerprint. A construct the parser cannot read counts as consuming.
+back into the fingerprint. A construct the parser cannot read counts as consuming, and so does any tracked
+symlink inside the context. The Dockerfile, its `.dockerignore`, and the context's `.dockerignore`,
+`hardening.yaml`, `.trivyignore.yaml`, `.grype.yaml` and `tests/smoke.sh` are always included, whatever the list says.
 On a `push`, `publish` compares the fingerprint with the annotation
 `io.github.d10scot.inputs-fingerprint` on the index currently tagged `latest`. When they
 are equal it pushes nothing, reports `published=false` with a `skipped_reason`, and the

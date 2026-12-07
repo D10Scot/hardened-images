@@ -636,6 +636,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/regctl-home"
           regctl() { docker run --rm -i -v "$RUNNER_TEMP/regctl-home:/home/regctl" -v "$PWD/art:/art:ro" -e HOME=/home/regctl --user "$(id -u):$(id -g)" "$REGCTL_IMAGE" "$@"; }
           printf '%s' "$GH_TOKEN" | regctl registry login ghcr.io -u "$GITHUB_ACTOR" --pass-stdin
+          # Skip a push whose inputs are unchanged (STANDARD 4.1, KD-024), BEFORE anything is imported or tagged. Push events only: schedule and
+          # workflow_dispatch always publish. Every uncertainty (no fingerprint, no latest, no annotation, any
+          # read error) falls through to publishing.
+          if [ "$EVENT" = push ] && [ -n "$FINGERPRINT" ]; then
+            have_fp=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "io.github.d10scot.inputs-fingerprint"}}' 2>/dev/null || true)
+            if [ -n "$have_fp" ] && [ "$have_fp" = "$FINGERPRINT" ]; then
+              rev=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)
+              reason="inputs unchanged since ${rev:-unknown revision}"
+              { echo "published=false"; echo "skipped_reason=$reason"; echo "index_digest="; echo "image_ref="; echo "subjects=[]"; } >> "$GITHUB_OUTPUT"
+              echo "::notice::publish skipped: $reason (inputs fingerprint $FINGERPRINT)"
+              { echo "### Publish skipped"; echo "- $reason"; echo "- inputs fingerprint of this push: \`$FINGERPRINT\`"; echo "- inputs fingerprint on \`$REPO:latest\`: \`$have_fp\`"; } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           refs=(); subjects='[]'
           for row in $(jq -c '.[]' <<<"$MATRIX"); do
             plat=$(jq -r .platform <<<"$row"); arch=$(jq -r .arch <<<"$row")
@@ -651,20 +665,6 @@ jobs:
             refs+=(--ref "$REPO@$got_d")
             subjects=$(jq -c --arg p "$plat" --arg a "$arch" --arg d "$got_d" '. + [{kind:"platform",platform:$p,arch:$a,digest:$d}]' <<<"$subjects")
           done
-          # Skip a push whose inputs are unchanged (STANDARD 4.1, KD-024). Push events only: schedule and
-          # workflow_dispatch always publish. Every uncertainty (no fingerprint, no latest, no annotation, any
-          # read error) falls through to publishing.
-          if [ "$EVENT" = push ] && [ -n "$FINGERPRINT" ]; then
-            have_fp=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "io.github.d10scot.inputs-fingerprint"}}' 2>/dev/null || true)
-            if [ -n "$have_fp" ] && [ "$have_fp" = "$FINGERPRINT" ]; then
-              rev=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)
-              reason="inputs unchanged since ${rev:-unknown revision}"
-              { echo "published=false"; echo "skipped_reason=$reason"; echo "index_digest="; echo "image_ref="; echo "subjects=[]"; } >> "$GITHUB_OUTPUT"
-              echo "::notice::publish skipped: $reason (inputs fingerprint $FINGERPRINT)"
-              { echo "### Publish skipped"; echo "- $reason"; echo "- inputs fingerprint of this push: \`$FINGERPRINT\`"; echo "- inputs fingerprint on \`$REPO:latest\`: \`$have_fp\`"; } >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-          fi
           prev=$(regctl image digest "$REPO:latest" 2>/dev/null || true)
           annots=(--annotation "org.opencontainers.image.revision=$GITHUB_SHA")
           [ -z "$FINGERPRINT" ] || annots+=(--annotation "io.github.d10scot.inputs-fingerprint=$FINGERPRINT")

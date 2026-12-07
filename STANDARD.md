@@ -137,6 +137,27 @@ fail validation under a read-only PR caller.
 job is skipped with a notice. This publish condition is evaluated inside the central
 workflow, and the caller cannot forge either value.
 
+A `push` additionally publishes only when the image repo's inputs changed (KD-024).
+`resolve` computes `inputs_fingerprint`, a sha256 over the sorted `<mode> <blob sha> <path>`
+lines of `git ls-tree -r HEAD`, leaving out files that cannot change the image: `**/*.md`,
+`docs/**`, `LICENSE`, `LICENSE.*`, `COPYING*`, `.github/ISSUE_TEMPLATE/**`,
+`.github/PULL_REQUEST_TEMPLATE*`, `CODEOWNERS`, `.github/CODEOWNERS`, `.gitignore`,
+`.editorconfig`, `renovate.json`, `.github/renovate.json` and `.github/renovate.json5`
+(the list is fixed centrally, not an input; single names and `docs/` match at any depth).
+`.gitattributes` and workflow files are never ignored. An ignorable path inside the build
+context that the build can read is **not** ignored: a `COPY` or `ADD` without `--from`
+whose source is `.`, a directory holding it, the path or a glob matching it, or any
+`RUN --mount=type=bind` without `from=`, brings every ignorable context file it can reach
+back into the fingerprint. A construct the parser cannot read counts as consuming.
+On a `push`, `publish` compares the fingerprint with the annotation
+`io.github.d10scot.inputs-fingerprint` on the index currently tagged `latest`. When they
+are equal it pushes nothing, reports `published=false` with a `skipped_reason`, and the
+`attest` job is skipped. A missing fingerprint, tag or annotation, a read error, or any
+other event (`schedule`, `workflow_dispatch`) publishes as before, so the weekly rebuild
+of section 11 is unaffected. A publish writes the annotations
+`io.github.d10scot.inputs-fingerprint` and `org.opencontainers.image.revision` (the
+caller commit) on the index.
+
 The app version is **not** an input. `resolve` reads it from the Dockerfile's
 `ARG APP_VERSION` default (the single source Renovate updates), so it cannot drift.
 
@@ -198,15 +219,15 @@ outputs.
 
 | Output | Value |
 | --- | --- |
-| `index-digest` | `sha256:…` of the published multi-arch index, or empty when not published. |
+| `index-digest` | `sha256:…` of the published multi-arch index, or empty when not published, including a push skipped for unchanged inputs (4.1). |
 | `platform-digests` | JSON object `{"linux/amd64":"sha256:…","linux/arm64":"sha256:…"}`, always set. On a PR these are the build digests. |
-| `published` | `"true"` or `"false"`. |
+| `published` | `"true"` or `"false"`. `"false"` also for a push skipped because its inputs fingerprint equals the one on `latest` (4.1); callers that need a digest then read the one at `latest`. |
 | `image-ref` | `ghcr.io/d10scot/<image>@<index-digest>` when published. |
 
 ### 4.5 Tags
 
 The registry is `ghcr.io/d10scot/<image>`, and the package is public and linked to the
-image repo. Tags pushed on publish:
+image repo. Tags pushed on publish (a push with unchanged inputs moves none of them, 4.1):
 
 - `<version>`: rolling for that upstream version (`APP_VERSION` without a leading `v`), moved by rebuilds.
 - `<version>-<shortsha>`: one per commit of the image repo. It is pushed only if absent, so a weekly rebuild of the same commit never moves it.

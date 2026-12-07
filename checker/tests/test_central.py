@@ -1278,5 +1278,378 @@ class HardenRunnerEgress(unittest.TestCase):
         self.assertTrue(any("host:port" in x for x in p), p)
 
 
+# ---------------------------------------------------------------- skip publish on unchanged inputs (KD-024)
+sys.path.insert(0, str(ROOT / "checker"))
+import fingerprint as fp_mod  # noqa: E402
+import hlib as hlib_mod  # noqa: E402
+
+BASE = "FROM dhi.io/static:1@sha256:" + "a" * 64
+DF_COPY_FROM = BASE + " AS build\n" + BASE + "\nCOPY --from=build /x /x\n"
+
+
+def fp_entries(extra: dict[str, str] | None = None, mode: dict[str, str] | None = None) -> list[tuple[str, str, str]]:
+    files = {"Dockerfile": "d1", "hardening.yaml": "h1", "README.md": "r1", "docs/a.md": "a1", "docs/b.txt": "b1", "LICENSE": "l1",
+             ".github/workflows/ci.yml": "w1", ".trivyignore.yaml": "t1", "src/main.go": "m1", "src/NOTES.md": "n1", "renovate.json": "rj1"}
+    files.update(extra or {})
+    return [((mode or {}).get(path, "100644"), sha, path) for path, sha in files.items()]
+
+
+def fp_of(entries, df_text=DF_COPY_FROM, context="."):
+    return fp_mod.fingerprint(entries, context, hlib_mod.parse_dockerfile(df_text))
+
+
+class InputsFingerprint(unittest.TestCase):
+    def test_docs_only_change_keeps_the_fingerprint(self):
+        base = fp_of(fp_entries())
+        self.assertEqual(base, fp_of(fp_entries({"README.md": "r2", "docs/a.md": "a2", "docs/b.txt": "b2", "LICENSE": "l2", "src/NOTES.md": "n2", "renovate.json": "rj2"})))
+        self.assertEqual(base, fp_of(fp_entries({".github/ISSUE_TEMPLATE/bug.yml": "i1", ".github/PULL_REQUEST_TEMPLATE.md": "p1", "CODEOWNERS": "c1", ".github/CODEOWNERS": "c2", ".gitignore": "g1", ".editorconfig": "e1", "LICENSE.txt": "l3", "COPYING": "c3", ".github/renovate.json5": "r5"})))
+
+    def test_new_or_removed_ignorable_file_keeps_the_fingerprint(self):
+        self.assertEqual(fp_of(fp_entries()), fp_of([e for e in fp_entries() if e[2] != "docs/a.md"]))
+
+    def test_input_changes_alter_the_fingerprint(self):
+        base = fp_of(fp_entries())
+        for path in ("Dockerfile", "hardening.yaml", ".github/workflows/ci.yml", ".trivyignore.yaml", "src/main.go"):
+            self.assertNotEqual(base, fp_of(fp_entries({path: "changed"})), path)
+        self.assertNotEqual(base, fp_of(fp_entries({".gitattributes": "x"})), ".gitattributes affects checkout bytes and is never ignorable")
+        self.assertNotEqual(base, fp_of(fp_entries({"new/file.go": "x"})))
+
+    def test_mode_change_alters_the_fingerprint(self):
+        self.assertNotEqual(fp_of(fp_entries()), fp_of(fp_entries(mode={"src/main.go": "100755"})))
+
+    def test_path_rename_alters_the_fingerprint(self):
+        a = fp_entries()
+        b = [(m, s, "src/other.go" if p == "src/main.go" else p) for m, s, p in a]
+        self.assertNotEqual(fp_of(a), fp_of(b))
+
+    def test_order_does_not_matter(self):
+        self.assertEqual(fp_of(fp_entries()), fp_of(list(reversed(fp_entries()))))
+
+    def test_copy_dot_includes_markdown_in_context(self):
+        for src in ("./", ".", "./."):
+            df = BASE + f"\nCOPY {src} /app/\n"
+            self.assertNotEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"README.md": "r2"}), df), src)
+
+    def test_copy_of_a_directory_containing_the_doc_includes_it(self):
+        df = BASE + "\nCOPY src /app\n"
+        self.assertNotEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"src/NOTES.md": "n2"}), df))
+        self.assertEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"README.md": "r2"}), df), "a doc outside the copied directory stays ignorable")
+
+    def test_copy_of_the_doc_itself_includes_it(self):
+        df = BASE + "\nCOPY docs/a.md /a.md\n"
+        self.assertNotEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"docs/a.md": "a2"}), df))
+        self.assertEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"docs/b.txt": "b2"}), df), "only the named file is consumed")
+
+    def test_glob_copy_matching_a_doc_includes_it(self):
+        for glob in ("*.md", "docs/*.md", "docs/a.*", "d?cs/a.md", "**/*.md", "docs/[a]*"):
+            df = BASE + f"\nCOPY {glob} /d/\n"
+            self.assertNotEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"docs/a.md": "a2", "README.md": "r2"}), df), glob)
+
+    def test_glob_that_does_not_match_leaves_the_doc_ignorable(self):
+        df = BASE + "\nCOPY src/*.go /d/\n"
+        self.assertEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"docs/a.md": "a2", "README.md": "r2", "src/NOTES.md": "n2"}), df))
+
+    def test_star_does_not_cross_a_directory(self):
+        df = BASE + "\nCOPY *.md /d/\n"
+        self.assertEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"docs/a.md": "a2"}), df))
+        self.assertNotEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"README.md": "r2"}), df))
+
+    def test_bind_mount_without_from_includes_every_context_doc(self):
+        for mount in ("type=bind,target=/m", "target=/m", "type=bind,source=docs,target=/m"):
+            df = BASE + f"\nRUN --mount={mount} true\n"
+            self.assertNotEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"README.md": "r2"}), df), mount)
+
+    def test_bind_mount_with_from_and_other_mount_types_do_not(self):
+        for mount in ("type=bind,from=b,target=/m", "type=cache,target=/c", "type=tmpfs,target=/t"):
+            df = BASE + f" AS b\n{BASE}\nRUN --mount={mount} true\n"
+            self.assertEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"README.md": "r2"}), df), mount)
+
+    def test_unparseable_mount_or_copy_fails_toward_publishing(self):
+        for line in ('RUN --mount="type=bind,target=/m true', "COPY $SRC /d/"):
+            df = BASE + f"\n{line}\n"
+            self.assertNotEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"README.md": "r2"}), df), line)
+
+    def test_doc_outside_the_context_is_ignorable_even_with_copy_dot(self):
+        df = BASE + "\nCOPY . /app\n"
+        a = fp_entries({"app/Dockerfile": "d", "app/x.go": "x", "other/README.md": "r"})
+        b = fp_entries({"app/Dockerfile": "d", "app/x.go": "x", "other/README.md": "r2"})
+        self.assertEqual(fp_of(a, df, context="app"), fp_of(b, df, context="app"))
+        c = fp_entries({"app/README.md": "r"})
+        d = fp_entries({"app/README.md": "r2"})
+        self.assertNotEqual(fp_of(c, df, context="app"), fp_of(d, df, context="app"), "a doc inside the context is copied by COPY .")
+
+    def test_context_prefix_is_a_path_boundary(self):
+        df = BASE + "\nCOPY . /app\n"
+        a = fp_entries({"app/x": "1", "app2/README.md": "r"})
+        b = fp_entries({"app/x": "1", "app2/README.md": "r2"})
+        self.assertEqual(fp_of(a, df, context="app"), fp_of(b, df, context="app"))
+
+    def test_copy_from_a_stage_or_image_is_not_the_context(self):
+        df = BASE + " AS build\n" + BASE + "\nCOPY --from=build --chown=1:1 /src/LICENSE /l\n"
+        self.assertEqual(fp_of(fp_entries(), df), fp_of(fp_entries({"LICENSE": "l2", "README.md": "r2"}), df))
+
+    def test_fixture_docs_are_ignorable_against_the_real_fixture_dockerfile(self):
+        text = (ROOT / "fixture/Dockerfile").read_text()
+        keep = ("Dockerfile", "hardening.yaml")
+        ent = [("100644", "aa", f"fixture/{n}") for n in ("Dockerfile", "hardening.yaml", "LICENSE", "README.md", "SECURITY.md", "docs/SLSA.md", "renovate.json")]
+        ent2 = [(m, s if p.split("/", 1)[1] in keep else "bb", p) for m, s, p in ent]
+        self.assertEqual(fp_of(ent, text, context="fixture"), fp_of(ent2, text, context="fixture"))
+
+    def test_tree_entries_reads_git_ls_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            (Path(d) / "a b.txt").write_text("x")
+            (Path(d) / "run.sh").write_text("#!/bin/sh\n")
+            (Path(d) / "run.sh").chmod(0o755)
+            subprocess.run(["git", "-C", d, "add", "."], check=True)
+            subprocess.run(["git", "-C", d, "-c", "user.email=a@b", "-c", "user.name=n", "commit", "-q", "-m", "m"], check=True)
+            rows = fp_mod.tree_entries(Path(d))
+        self.assertEqual({(m, p) for m, _, p in rows}, {("100644", "a b.txt"), ("100755", "run.sh")})
+
+    def test_resolve_emits_the_fingerprint_from_the_committed_tree(self):
+        def git(d, *a):
+            subprocess.run(["git", "-C", d, "-c", "user.email=a@b", "-c", "user.name=n", *a], check=True, capture_output=True)
+
+        def resolve(d):
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/resolve.py"), "--image", "x", "--context", "c", "--dockerfile", "c/Dockerfile", "--platforms", "linux/amd64", "--sha", "0" * 40], capture_output=True, text=True, cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)["inputs_fingerprint"]
+
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copytree(ROOT / "fixture", Path(d) / "c")
+            git(d, "init", "-q")
+            git(d, "add", ".")
+            git(d, "commit", "-q", "-m", "1")
+            first = resolve(d)
+            self.assertRegex(first, r"^[0-9a-f]{64}$")
+            (Path(d) / "c/README.md").write_text("docs only\n")
+            git(d, "commit", "-qam", "docs")
+            self.assertEqual(resolve(d), first)
+            h = Path(d) / "c/hardening.yaml"
+            h.write_text(h.read_text() + "\n# x\n")
+            git(d, "commit", "-qam", "input")
+            self.assertNotEqual(resolve(d), first)
+
+    def test_resolve_outside_a_git_repo_gives_an_empty_fingerprint_not_a_failure(self):
+        r = run_resolve(FIX)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("inputs_fingerprint=\n", r.stdout)
+        self.assertIn("no inputs fingerprint", r.stderr)
+
+
+# ---------------------------------------------------------------- skip-publish wiring: publish / attest / result / verify-fixture
+def _step(doc, job, name_part):
+    return next(s for s in doc["jobs"][job]["steps"] if name_part in s.get("name", ""))
+
+
+def _tool_env(tmp: Path, stubs: dict[str, str], real=("bash", "jq", "id", "mkdir", "cut", "cat")) -> dict[str, str]:
+    """Allowlisted environment: PATH holds only the stubs and the named real tools (never the ambient PATH)."""
+    bindir = tmp / "bin"
+    bindir.mkdir()
+    for name, body in stubs.items():
+        (bindir / name).write_text("#!/usr/bin/env bash\n" + body)
+        (bindir / name).chmod(0o755)
+    for name in real:
+        src = shutil.which(name)
+        assert src, name
+        (bindir / name).symlink_to(src)
+    return {"PATH": str(bindir), "HOME": str(tmp), "TMPDIR": str(tmp), "LANG": "C"}
+
+
+DOCKER_STUB = r"""
+# fake regctl behind `docker run ... "$REGCTL_IMAGE" <regctl args>`
+args=("$@"); i=0
+for a in "${args[@]}"; do i=$((i+1)); [ "$a" = "$REGCTL_IMAGE" ] && break; done
+rargs=("${args[@]:$i}")
+echo "${rargs[*]}" >> "$STUB_LOG"
+case "${rargs[0]} ${rargs[1]}" in
+  "manifest get")
+    [ -z "${FAKE_NO_LATEST:-}" ] || exit 1
+    case "$*" in *inputs-fingerprint*) printf '%s' "${FAKE_FP:-}";; *revision*) printf '%s' "${FAKE_REV:-}";; esac;;
+  "image digest") case "${rargs[2]}" in *:latest) [ -z "${FAKE_NO_LATEST:-}" ] || exit 1; echo sha256:oldlatest;; *) echo sha256:newindex;; esac;;
+esac
+exit 0
+"""
+PUSH_STEP = "Push the exact scanned archives"
+BASH = shutil.which("bash")
+
+
+class SkipPublishWiring(unittest.TestCase):
+    PUBLISH = yaml.safe_load((WF / "publish-image.yml").read_text())
+
+    def run_publish(self, *, event="push", fp="F1", have_fp="F1", rev="abc1234", no_latest=False, script=None):
+        script = script or _step(self.PUBLISH, "publish", PUSH_STEP)["run"]
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            env = _tool_env(tmp, {"docker": DOCKER_STUB})
+            self.assertEqual(shutil.which("docker", path=env["PATH"]), str(tmp / "bin/docker"), "the fake docker must be the one that resolves")
+            out, summ, log = tmp / "out", tmp / "sum", tmp / "log"
+            for f in (out, summ, log):
+                f.write_text("")
+            env.update(GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(summ), STUB_LOG=str(log), RUNNER_TEMP=str(tmp), GITHUB_ACTOR="a", GITHUB_SHA="c" * 40,
+                       GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", REGCTL_IMAGE="fake:regctl", GH_TOKEN="t", IMAGE="img", MATRIX="[]",
+                       TAGS='["1.0","1.0-abc1234","latest"]', VERSION="1.0", SHORT_TAG="1.0-abc1234", WANT_DIGESTS="{}", WANT_SHA="{}",
+                       FINGERPRINT=fp, EVENT=event, FAKE_FP=have_fp, FAKE_REV=rev)
+            if no_latest:
+                env["FAKE_NO_LATEST"] = "1"
+            r = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, cwd=d)
+            outs = dict(l.split("=", 1) for l in out.read_text().splitlines() if "=" in l)
+            return r, outs, log.read_text(), summ.read_text()
+
+    def test_push_with_unchanged_fingerprint_publishes_nothing(self):
+        r, outs, log, summ = self.run_publish()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs["published"], "false")
+        self.assertEqual(outs["skipped_reason"], "inputs unchanged since abc1234")
+        self.assertEqual(outs["index_digest"], "")
+        self.assertEqual(outs["subjects"], "[]")
+        self.assertIn("::notice::publish skipped: inputs unchanged since abc1234", r.stdout)
+        self.assertEqual(summ.count("F1"), 2, "step summary names both fingerprints")
+        for forbidden in ("index create", "image copy", "image import"):
+            self.assertNotIn(forbidden, log, f"skip path wrote to the registry: {forbidden}")
+
+    def test_push_with_changed_fingerprint_publishes_with_both_annotations(self):
+        r, outs, log, _ = self.run_publish(fp="F2", have_fp="F1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs["published"], "true")
+        self.assertEqual(outs["skipped_reason"], "")
+        create = next(l for l in log.splitlines() if l.startswith("index create"))
+        self.assertIn("--annotation io.github.d10scot.inputs-fingerprint=F2", create)
+        self.assertIn(f"--annotation org.opencontainers.image.revision={'c' * 40}", create)
+        self.assertIn("image copy", log)
+
+    def test_every_uncertainty_publishes(self):
+        cases = {
+            "schedule": dict(event="schedule"),
+            "workflow_dispatch": dict(event="workflow_dispatch"),
+            "no annotation on latest": dict(have_fp=""),
+            "no latest tag": dict(no_latest=True),
+            "no fingerprint computed": dict(fp=""),
+        }
+        for name, kw in cases.items():
+            r, outs, log, _ = self.run_publish(**kw)
+            self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
+            self.assertEqual(outs.get("published"), "true", f"{name}: must publish, not skip")
+            self.assertIn("index create", log, name)
+
+    def test_event_is_the_callers_real_event_name(self):
+        step = _step(self.PUBLISH, "publish", PUSH_STEP)
+        self.assertEqual(step["env"]["EVENT"], "${{ github.event_name }}")
+        self.assertIn('[ "$EVENT" = push ] && [ -n "$FINGERPRINT" ]', step["run"])
+
+    def test_mutation_skip_without_event_check_is_caught(self):
+        s = _step(self.PUBLISH, "publish", PUSH_STEP)["run"].replace('[ "$EVENT" = push ] && ', "")
+        _, outs, _, _ = self.run_publish(event="schedule", script=s)
+        self.assertEqual(outs.get("published"), "false", "mutation sanity: without the event check a schedule run would skip")
+
+    def test_mutation_missing_annotation_flag_is_caught(self):
+        s = _step(self.PUBLISH, "publish", PUSH_STEP)["run"].replace('annots=(--annotation "org.opencontainers.image.revision=$GITHUB_SHA")', "annots=()")
+        _, _, log, _ = self.run_publish(fp="F2", have_fp="F1", script=s)
+        self.assertNotIn("image.revision", next(l for l in log.splitlines() if l.startswith("index create")), "mutation sanity")
+
+    def test_attest_is_gated_on_published_and_the_matrix_survives_a_skip(self):
+        att = self.PUBLISH["jobs"]["attest"]
+        self.assertEqual(att["if"], "${{ needs.publish.outputs.published == 'true' }}")
+        inc = att["strategy"]["matrix"]["include"]
+        self.assertIn("needs.publish.outputs.published == 'true' && needs.publish.outputs.subjects", inc)
+        self.assertIn("'[{\"kind\":\"none\"}]'", inc)
+        self.assertEqual(self.PUBLISH["jobs"]["publish"]["outputs"]["skipped_reason"], "${{ steps.push.outputs.skipped_reason }}")
+
+    def run_result(self, needs: dict, should_publish="true", script=None):
+        script = script or _step(self.PUBLISH, "result", "Every job succeeded")["run"]
+        with tempfile.TemporaryDirectory() as d:
+            env = _tool_env(Path(d), {})
+            env.update(NEEDS=json.dumps(needs), SHOULD_PUBLISH=should_publish)
+            return subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, cwd=d)
+
+    @staticmethod
+    def needs(**over):
+        n = {k: {"result": "success", "outputs": {}} for k in ("resolve", "verify-bases", "build", "scan", "smoke", "publish", "attest")}
+        n["publish"]["outputs"] = {"published": "true", "skipped_reason": ""}
+        for k, v in over.items():
+            n[k.replace("_", "-")] = v
+        return n
+
+    SKIPPED_PUB = {"result": "success", "outputs": {"published": "false", "skipped_reason": "inputs unchanged since abc"}}
+    SKIPPED = {"result": "skipped", "outputs": {}}
+
+    def test_result_accepts_attest_skipped_only_for_a_reported_skip(self):
+        r = self.run_result(self.needs(publish=self.SKIPPED_PUB, attest=self.SKIPPED))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.run_result(self.needs()).returncode, 0)
+
+    def test_result_still_fails_on_every_real_failure(self):
+        no_reason = {"result": "success", "outputs": {"published": "false", "skipped_reason": ""}}
+        cases = {
+            "attest skipped although publish published": (self.needs(attest=self.SKIPPED), "attest"),
+            "attest skipped, published=false but no reason": (self.needs(publish=no_reason, attest=self.SKIPPED), "attest"),
+            "attest skipped, publish failed": (self.needs(publish={"result": "failure", "outputs": {}}, attest=self.SKIPPED), "publish,attest"),
+            "attest failed after a skip": (self.needs(publish=self.SKIPPED_PUB, attest={"result": "failure", "outputs": {}}), "attest"),
+            "build failed on a skipped publish": (self.needs(publish=self.SKIPPED_PUB, attest=self.SKIPPED, build={"result": "failure", "outputs": {}}), "build"),
+            "publish skipped by condition when it should run": (self.needs(publish=self.SKIPPED, attest=self.SKIPPED), "publish,attest"),
+        }
+        for name, (needs, bad) in cases.items():
+            r = self.run_result(needs)
+            self.assertEqual(r.returncode, 1, name)
+            self.assertIn(f"not successful: {bad}", r.stdout + r.stderr, name)
+
+    def test_result_still_allows_publish_and_attest_skipped_off_main(self):
+        self.assertEqual(self.run_result(self.needs(publish=self.SKIPPED, attest=self.SKIPPED), should_publish="false").returncode, 0)
+
+    def test_mutation_result_that_ignores_the_reason_is_caught(self):
+        script = _step(self.PUBLISH, "result", "Every job succeeded")["run"].replace(' and ((.publish.outputs.skipped_reason // "") != "")', "")
+        self.assertNotIn("skipped_reason", script, "mutation sanity")
+        no_reason = {"result": "success", "outputs": {"published": "false", "skipped_reason": ""}}
+        r = self.run_result(self.needs(publish=no_reason, attest=self.SKIPPED), script=script)
+        self.assertEqual(r.returncode, 0, "the mutant accepts a reasonless skip, which the real script rejects")
+
+    def test_published_output_documents_the_skip(self):
+        out = self.PUBLISH[True]["workflow_call"]["outputs"]  # PyYAML reads the key `on` as True
+        self.assertIn("skipped", out["published"]["description"])
+        self.assertIn("skipped", out["index-digest"]["description"])
+
+
+class VerifyFixtureOnSkip(unittest.TestCase):
+    CI = yaml.safe_load((WF / "ci.yml").read_text())
+
+    def run_verify(self, published: str, digest: str):
+        step = _step(self.CI, "verify-fixture", "Verify the published digest")
+        self.assertEqual(step["env"]["PUBLISHED"], "${{ needs.fixture-publish.outputs.published }}")
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            env = _tool_env(tmp, {
+                "docker": 'echo "docker $*" >> "$STUB_LOG"; echo sha256:currentlatest',
+                "cosign": 'echo "cosign $*" >> "$STUB_LOG"',
+                "gh": 'echo "gh $*" >> "$STUB_LOG"; echo "[{\\"verificationResult\\":{\\"signature\\":{\\"certificate\\":{}}}}]"',
+            })
+            log = tmp / "log"
+            log.write_text("")
+            env.update(STUB_LOG=str(log), GH_TOKEN="t", IMAGE="ghcr.io/d10scot/hardened-fixture", DIGEST=digest, PUBLISHED=published)
+            r = subprocess.run([BASH, "-c", step["run"]], env=env, capture_output=True, text=True, cwd=d)
+            return r, log.read_text()
+
+    def test_skipped_publish_verifies_the_current_latest_with_the_same_checks(self):
+        r, log = self.run_verify("false", "")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("imagetools inspect ghcr.io/d10scot/hardened-fixture:latest", log)
+        self.assertEqual(log.count("ghcr.io/d10scot/hardened-fixture@sha256:currentlatest"), 3, "both cosign verifies and gh attestation verify use the digest read from latest")
+        self.assertIn("gh attestation verify oci://ghcr.io/d10scot/hardened-fixture@sha256:currentlatest", log)
+
+    def test_published_run_verifies_the_new_digest_and_never_reads_latest(self):
+        r, log = self.run_verify("true", "sha256:fresh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("imagetools", log)
+        self.assertIn("hardened-fixture@sha256:fresh", log)
+
+    def test_no_digest_and_not_a_reported_skip_still_fails(self):
+        for published in ("", "true"):
+            r, _ = self.run_verify(published, "")
+            self.assertEqual(r.returncode, 1, published)
+            self.assertIn("no published digest", r.stdout + r.stderr)
+
+    def test_least_privilege_is_unchanged(self):
+        self.assertEqual(self.CI["jobs"]["verify-fixture"]["permissions"], {"contents": "read", "packages": "read", "attestations": "read"})
+
+
 if __name__ == "__main__":
     unittest.main()

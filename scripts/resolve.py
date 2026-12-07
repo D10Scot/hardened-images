@@ -10,10 +10,12 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checker"))
+import fingerprint  # noqa: E402
 import hlib  # noqa: E402
 import yaml  # noqa: E402
 
@@ -89,6 +91,14 @@ def main() -> None:
     if mode not in ("S", "R", "W"):
         die("hardening.yaml mode must be S, R or W")
 
+    # Content fingerprint of the repo's inputs (STANDARD 4.1). Any failure yields an empty value, which `publish`
+    # never treats as "unchanged": fail toward publishing.
+    try:
+        fp = fingerprint.fingerprint(fingerprint.tree_entries(Path(".")), a.context, df)
+    except (subprocess.CalledProcessError, OSError, ValueError) as e:
+        print(f"resolve: warning: no inputs fingerprint ({type(e).__name__}); publish will not be skipped", file=sys.stderr)
+        fp = ""
+
     short = a.sha[:7]
     out = {
         "version": tagver,
@@ -104,6 +114,7 @@ def main() -> None:
         "syntax": df.syntax,
         "final_base": final,
         "remote_adds": json.dumps(hlib.remote_adds(df)),
+        "inputs_fingerprint": fp,
         "source_date_epoch": os.environ.get("SOURCE_DATE_EPOCH", "0"),
     }
     sink = os.environ.get("GITHUB_OUTPUT")

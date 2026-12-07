@@ -10,6 +10,7 @@
       published: ${{ steps.push.outputs.published }}
       index_digest: ${{ steps.push.outputs.index_digest }}
       image_ref: ${{ steps.push.outputs.image_ref }}
+      skipped_reason: ${{ steps.push.outputs.skipped_reason }}
       subjects: ${{ steps.push.outputs.subjects }}
     steps:
       # Egress policy (KD-005). Observed in audit over 12 runs. ghcr.io and pkg-containers.githubusercontent.com: the registry push.
@@ -57,6 +58,8 @@
           TAGS: ${{ needs.resolve.outputs.tags }}
           VERSION: ${{ needs.resolve.outputs.version }}
           SHORT_TAG: ${{ needs.resolve.outputs.short_tag }}
+          FINGERPRINT: ${{ needs.resolve.outputs.inputs_fingerprint }}
+          EVENT: ${{ github.event_name }}
           WANT_DIGESTS: ${{ needs.scan.outputs.platform_digests }}
           WANT_SHA: ${{ needs.scan.outputs.archive_sha256 }}
         run: |
@@ -80,8 +83,24 @@
             refs+=(--ref "$REPO@$got_d")
             subjects=$(jq -c --arg p "$plat" --arg a "$arch" --arg d "$got_d" '. + [{kind:"platform",platform:$p,arch:$a,digest:$d}]' <<<"$subjects")
           done
+          # Skip a push whose inputs are unchanged (STANDARD 4.1, KD-024). Push events only: schedule and
+          # workflow_dispatch always publish. Every uncertainty (no fingerprint, no latest, no annotation, any
+          # read error) falls through to publishing.
+          if [ "$EVENT" = push ] && [ -n "$FINGERPRINT" ]; then
+            have_fp=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "io.github.d10scot.inputs-fingerprint"}}' 2>/dev/null || true)
+            if [ -n "$have_fp" ] && [ "$have_fp" = "$FINGERPRINT" ]; then
+              rev=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)
+              reason="inputs unchanged since ${rev:-unknown revision}"
+              { echo "published=false"; echo "skipped_reason=$reason"; echo "index_digest="; echo "image_ref="; echo "subjects=[]"; } >> "$GITHUB_OUTPUT"
+              echo "::notice::publish skipped: $reason (inputs fingerprint $FINGERPRINT)"
+              { echo "### Publish skipped"; echo "- $reason"; echo "- inputs fingerprint of this push: \`$FINGERPRINT\`"; echo "- inputs fingerprint on \`$REPO:latest\`: \`$have_fp\`"; } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           prev=$(regctl image digest "$REPO:latest" 2>/dev/null || true)
-          regctl index create "$REPO:$VERSION" "${refs[@]}"
+          annots=(--annotation "org.opencontainers.image.revision=$GITHUB_SHA")
+          [ -z "$FINGERPRINT" ] || annots+=(--annotation "io.github.d10scot.inputs-fingerprint=$FINGERPRINT")
+          regctl index create "$REPO:$VERSION" "${refs[@]}" "${annots[@]}"
           idx=$(regctl image digest "$REPO:$VERSION")
           for t in $(jq -r '.[]' <<<"$TAGS"); do
             [ "$t" = "$VERSION" ] && continue
@@ -89,12 +108,14 @@
             regctl image copy "$REPO@$idx" "$REPO:$t"
           done
           subjects=$(jq -c --arg d "$idx" '. + [{kind:"index",platform:"",arch:"index",digest:$d}]' <<<"$subjects")
-          { echo "published=true"; echo "index_digest=$idx"; echo "image_ref=$REPO@$idx"; echo "subjects=$subjects"; } >> "$GITHUB_OUTPUT"
+          { echo "published=true"; echo "skipped_reason="; echo "index_digest=$idx"; echo "image_ref=$REPO@$idx"; echo "subjects=$subjects"; } >> "$GITHUB_OUTPUT"
           if [ -z "$prev" ]; then repro="no previous latest to compare"; elif [ "$prev" = "$idx" ]; then repro="MATCH: rebuild reproduced the published index digest"; else repro="MISMATCH: previous latest $prev, new $idx (reproducibility is measured, not gated)"; fi
           { echo "### Published"; echo "- index: \`$REPO@$idx\`"; echo "- platforms: \`$(jq -c . <<<"$subjects")\`"; echo "- reproducibility: $repro"; } >> "$GITHUB_STEP_SUMMARY"
 
   attest:
     needs: [resolve, publish]
+    # Nothing to sign when publish skipped an unchanged push (it reports published=false).
+    if: ${{ needs.publish.outputs.published == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -105,7 +126,8 @@
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.publish.outputs.subjects) }}
+        # The placeholder row only keeps the matrix non-empty when attest is skipped; the job `if` never lets it run.
+        include: ${{ fromJSON(needs.publish.outputs.published == 'true' && needs.publish.outputs.subjects || '[{"kind":"none"}]') }}
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
@@ -190,12 +212,13 @@
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - name: Every job succeeded (publish may be skipped only when the publish condition is false)
+      - name: Every job succeeded (publish may be skipped only when the publish condition is false; attest also when publish skipped unchanged inputs)
         env:
           NEEDS: ${{ toJSON(needs) }}
           SHOULD_PUBLISH: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[]|"\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq -r --arg sp "$SHOULD_PUBLISH" '[to_entries[] | select(.value.result != "success") | select((((.key == "publish" or .key == "attest") and .value.result == "skipped" and $sp == "false")) | not) | .key] | join(",")')
+          # attest may be skipped when publish itself succeeded and reported published=false WITH a reason.
+          bad=$(echo "$NEEDS" | jq -r --arg sp "$SHOULD_PUBLISH" '(.publish.result == "success" and .publish.outputs.published == "false" and ((.publish.outputs.skipped_reason // "") != "")) as $nopub | [to_entries[] | select(.value.result != "success") | select((((.key == "publish" or .key == "attest") and .value.result == "skipped" and $sp == "false") or (.key == "attest" and .value.result == "skipped" and $nopub)) | not) | .key] | join(",")')
           [ -z "$bad" ] || { echo "::error::not successful: $bad"; exit 1; }
           [ "$SHOULD_PUBLISH" = "true" ] || echo "::notice::publish skipped: not a push/schedule/dispatch on refs/heads/main"

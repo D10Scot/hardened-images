@@ -2,7 +2,7 @@
 
 `publish-image.yml` skips a push-triggered publish when this fingerprint equals the one annotated on the
 currently published `latest`. The fingerprint is a sha256 over the sorted `<mode> <blob sha> <path>` lines of
-`git ls-tree -r HEAD`, minus paths that cannot change the image. Every error path must lean toward a different
+`git ls-tree -r HEAD`, minus paths that cannot change the image (none at all when the tree holds a symlink). Every error path must lean toward a different
 (or empty) fingerprint, i.e. toward publishing: a wrong skip withholds a rebuild, a wrong publish only costs a tag move.
 """
 from __future__ import annotations
@@ -24,6 +24,8 @@ IGNORABLE_PATHS = frozenset({"CODEOWNERS", ".github/CODEOWNERS", ".gitignore", "
 
 def is_ignorable(path: str) -> bool:
     """True when the path is on the central ignore list (before the build-consumption safety rule)."""
+    if path.rsplit("/", 1)[-1] == ".gitattributes":
+        return False  # it changes the checkout bytes of files the build copies, wherever it sits
     return (
         path.endswith(".md")
         or path.startswith("docs/")
@@ -100,16 +102,18 @@ def protected_paths(context: str, dockerfile: str) -> set[str]:
 def fingerprint(entries: list[tuple[str, str, str]], context: str, df: hlib.Dockerfile, dockerfile: str) -> str:
     """entries are (mode, blob sha, path) as printed by `git ls-tree -r`. Returns the hex sha256."""
     keep = protected_paths(context, dockerfile)
-    # A tracked symlink inside the context can make a COPY source reach files the path matcher does not see.
-    symlinked = any(mode == "120000" and in_context(path, context) is not None for mode, _, path in entries)
+    # A tracked symlink ANYWHERE (the context directory, the Dockerfile, a file inside the context pointing out of it)
+    # can make the build read a path this matcher never sees, so with any symlink in the tree nothing is ignored.
+    symlinked = any(mode == "120000" for mode, _, _ in entries)
     lines = []
     for mode, sha, path in entries:
-        if is_ignorable(path) and path not in keep:
+        if is_ignorable(path) and path not in keep and not symlinked:
             rel = in_context(path, context)
-            if rel is None or not (symlinked or consumed_by_build(df, rel)):
+            if rel is None or not consumed_by_build(df, rel):
                 continue
         lines.append(f"{mode} {sha} {path}")
-    return hashlib.sha256(("\n".join(sorted(lines)) + "\n").encode()).hexdigest()
+    # NUL cannot occur in a git path, so no two different line sets hash alike.
+    return hashlib.sha256(("\0".join(sorted(lines)) + "\0").encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def tree_entries(repo: Path) -> list[tuple[str, str, str]]:

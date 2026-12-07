@@ -1200,6 +1200,9 @@ def egress_problems(wf: dict) -> list[str]:
             out.append("publish: ghcr.io:443 is not allowed")
         if name == "publish" and "pkg-containers.githubusercontent.com:443" not in eps:
             out.append("publish: pkg-containers.githubusercontent.com:443 is not allowed")
+        for h in ("tuf-repo-cdn.sigstore.dev:443", "release-assets.githubusercontent.com:443"):  # cosign skip gate (KD-024)
+            if name == "publish" and h not in eps:
+                out.append(f"publish: {h} is not allowed")
     return out
 
 
@@ -1266,6 +1269,11 @@ class HardenRunnerEgress(unittest.TestCase):
     def test_mutation_publish_without_pkg_containers_is_flagged(self):
         p = self.mutate("publish", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace("pkg-containers.githubusercontent.com:443", "")}))
         self.assertTrue(any("pkg-containers.githubusercontent.com:443 is not allowed" in x for x in p), p)
+
+    def test_mutation_publish_without_the_cosign_hosts_is_flagged(self):
+        for h in ("tuf-repo-cdn.sigstore.dev:443", "release-assets.githubusercontent.com:443"):
+            p = self.mutate("publish", lambda w: w.update({"allowed-endpoints": w["allowed-endpoints"].replace(h, "")}))
+            self.assertTrue(any(f"{h} is not allowed" in x for x in p), (h, p))
 
     def test_scan_pulls_from_docker_hub_so_the_redirect_rule_applies(self):
         # Pin that the rule reaches scan: it lists registry-1.docker.io and therefore must list both redirect hosts.
@@ -1423,10 +1431,36 @@ class InputsFingerprint(unittest.TestCase):
         ent = fp_entries({"src/link": "l"}, mode={"src/link": "120000"})
         ent2 = fp_entries({"src/link": "l", "docs/a.md": "a2", "README.md": "r2"}, mode={"src/link": "120000"})
         self.assertNotEqual(fp_of(ent, df), fp_of(ent2, df), "a symlink may point at any in-context file")
-        # a symlink outside the context does not matter
+        # a symlink anywhere in the tree turns the ignore list off (it can point into or out of the context)
         out = fp_entries({"other/link": "l"}, mode={"other/link": "120000"})
         out2 = fp_entries({"other/link": "l", "docs/a.md": "a2"}, mode={"other/link": "120000"})
-        self.assertEqual(fp_of(out, df, context="src"), fp_of(out2, df, context="src"))
+        self.assertNotEqual(fp_of(out, df, context="src"), fp_of(out2, df, context="src"))
+
+    def test_context_directory_symlinked_into_docs_hides_nothing(self):
+        df = BASE + "\nCOPY . /app\n"
+        mk = lambda sha: [("120000", "s", "img"), ("100644", "d", "docs/image/Dockerfile"), ("100644", sha, "docs/image/app.go"), ("100644", "h", "docs/image/hardening.yaml")]
+        self.assertNotEqual(fp_of(mk("1"), df, context="img", dockerfile="img/Dockerfile"), fp_of(mk("2"), df, context="img", dockerfile="img/Dockerfile"))
+
+    def test_dockerfile_symlinked_into_docs_hides_nothing(self):
+        mk = lambda sha: [("120000", "s", "Dockerfile"), ("100644", sha, "docs/Dockerfile")]
+        self.assertNotEqual(fp_of(mk("1")), fp_of(mk("2")))
+
+    def test_in_context_symlink_to_an_ignorable_file_outside_the_context_hides_nothing(self):
+        df = BASE + "\nCOPY . /app\n"
+        mk = lambda sha: [("100644", "d", "app/Dockerfile"), ("120000", "l", "app/notes"), ("100644", sha, "README.md")]
+        self.assertNotEqual(fp_of(mk("1"), df, context="app"), fp_of(mk("2"), df, context="app"))
+
+    def test_gitattributes_is_never_ignorable_even_under_docs(self):
+        for path in (".gitattributes", "docs/.gitattributes", "sub/docs/.gitattributes", "x/.gitattributes"):
+            self.assertNotEqual(fp_of(fp_entries({path: "a"})), fp_of(fp_entries({path: "b"})), path)
+
+    def test_markdown_extension_match_is_case_sensitive_so_upper_case_counts(self):
+        self.assertNotEqual(fp_of(fp_entries({"README.MD": "a"})), fp_of(fp_entries({"README.MD": "b"})))
+
+    def test_hash_input_is_nul_separated_so_a_newline_in_a_path_cannot_forge_two_lines(self):
+        one = [("100644", "a", "x\n100644 b y")]
+        two = [("100644", "a", "x"), ("100644", "b", "y")]
+        self.assertNotEqual(fp_of(one), fp_of(two))
 
     def test_root_anchored_entries_do_not_match_in_subdirectories(self):
         base = fp_of(fp_entries())
@@ -1481,7 +1515,7 @@ def _step(doc, job, name_part):
     return next(s for s in doc["jobs"][job]["steps"] if name_part in s.get("name", ""))
 
 
-def _tool_env(tmp: Path, stubs: dict[str, str], real=("bash", "jq", "id", "mkdir", "cut", "cat")) -> dict[str, str]:
+def _tool_env(tmp: Path, stubs: dict[str, str], real=("bash", "jq", "id", "mkdir", "cut", "cat", "sort", "tr")) -> dict[str, str]:
     """Allowlisted environment: PATH holds only the stubs and the named real tools (never the ambient PATH)."""
     bindir = tmp / "bin"
     bindir.mkdir()
@@ -1496,7 +1530,8 @@ def _tool_env(tmp: Path, stubs: dict[str, str], real=("bash", "jq", "id", "mkdir
 
 
 DOCKER_STUB = r"""
-# fake regctl behind `docker run ... "$REGCTL_IMAGE" <regctl args>`
+# fake `docker login` and fake regctl behind `docker run ... "$REGCTL_IMAGE" <regctl args>`
+if [ "$1" = login ]; then cat > /dev/null; echo "docker $*" >> "$STUB_LOG"; [ -z "${FAKE_LOGIN_FAIL:-}" ] || exit 1; exit 0; fi
 args=("$@"); i=0
 for a in "${args[@]}"; do i=$((i+1)); [ "$a" = "$REGCTL_IMAGE" ] && break; done
 rargs=("${args[@]:$i}")
@@ -1504,9 +1539,25 @@ echo "${rargs[*]}" >> "$STUB_LOG"
 case "${rargs[0]} ${rargs[1]}" in
   "manifest get")
     [ -z "${FAKE_NO_LATEST:-}" ] || exit 1
-    case "$*" in *inputs-fingerprint*) printf '%s' "${FAKE_FP:-}";; *revision*) printf '%s' "${FAKE_REV:-}";; esac;;
-  "image digest") case "${rargs[2]}" in *:latest) [ -z "${FAKE_NO_LATEST:-}" ] || exit 1; echo sha256:oldlatest;; *) echo sha256:newindex;; esac;;
+    case "$*" in
+      *inputs-fingerprint*) printf '%s' "${FAKE_FP:-}";;
+      *revision*) printf '%s' "${FAKE_REV:-}";;
+      *Manifests*) echo "sha256:plat1 linux/amd64"; [ -z "${FAKE_EXTRA_PLATFORM:-}" ] || echo "sha256:plat2 linux/arm64";;
+    esac;;
+  "image digest") case "${rargs[2]}" in
+    *:latest) [ -z "${FAKE_NO_LATEST:-}" ] || exit 1; echo sha256:cur;;
+    *:1.0) echo "${FAKE_VER_DIGEST:-sha256:cur}";;
+    *) echo sha256:newindex;; esac;;
+  "artifact list")
+    S=https://sigstore.dev/cosign/sign/v1; P=https://slsa.dev/provenance/v1; D=https://spdx.dev/Document/v2.3; C=https://cyclonedx.org/bom
+    case "${rargs[2]}" in *@sha256:cur) set -- $S $P;; *) set -- $S $P $D $C;; esac
+    for t in "$@"; do case " ${FAKE_MISSING:-} " in *" $t "*) ;; *) echo "$t";; esac; done;;
 esac
+exit 0
+"""
+COSIGN_STUB = r"""
+echo "cosign $*" >> "$STUB_LOG"
+case "$*" in *"${COSIGN_FAIL_ON:-NEVERMATCH}"*) exit 1;; esac
 exit 0
 """
 PUSH_STEP = "Push the exact scanned archives"
@@ -1516,19 +1567,23 @@ BASH = shutil.which("bash")
 class SkipPublishWiring(unittest.TestCase):
     PUBLISH = yaml.safe_load((WF / "publish-image.yml").read_text())
 
-    def run_publish(self, *, event="push", fp="F1", have_fp="F1", rev="abc1234", no_latest=False, script=None, matrix="[]"):
+    REV = "a" * 40
+
+    def run_publish(self, *, event="push", fp="F1", have_fp="F1", rev=REV, no_latest=False, script=None, matrix="[]", **extra_env):
         script = script or _step(self.PUBLISH, "publish", PUSH_STEP)["run"]
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            env = _tool_env(tmp, {"docker": DOCKER_STUB})
-            self.assertEqual(shutil.which("docker", path=env["PATH"]), str(tmp / "bin/docker"), "the fake docker must be the one that resolves")
+            env = _tool_env(tmp, {"docker": DOCKER_STUB, "cosign": COSIGN_STUB})
+            for tool in ("docker", "cosign"):
+                self.assertEqual(shutil.which(tool, path=env["PATH"]), str(tmp / "bin" / tool), f"the fake {tool} must be the one that resolves")
             out, summ, log = tmp / "out", tmp / "sum", tmp / "log"
             for f in (out, summ, log):
                 f.write_text("")
             env.update(GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(summ), STUB_LOG=str(log), RUNNER_TEMP=str(tmp), GITHUB_ACTOR="a", GITHUB_SHA="c" * 40,
                        GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", REGCTL_IMAGE="fake:regctl", GH_TOKEN="t", IMAGE="img", MATRIX=matrix,
                        TAGS='["1.0","1.0-abc1234","latest"]', VERSION="1.0", SHORT_TAG="1.0-abc1234", WANT_DIGESTS="{}", WANT_SHA="{}",
-                       FINGERPRINT=fp, EVENT=event, FAKE_FP=have_fp, FAKE_REV=rev)
+                       FINGERPRINT=fp, EVENT=event, FAKE_FP=have_fp, FAKE_REV=rev, GITHUB_REPOSITORY="D10Scot/hardened-images")
+            env.update(extra_env)
             if no_latest:
                 env["FAKE_NO_LATEST"] = "1"
             r = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, cwd=d)
@@ -1542,13 +1597,59 @@ class SkipPublishWiring(unittest.TestCase):
         r, outs, log, summ = self.run_publish(matrix=self.ROW)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(outs["published"], "false")
-        self.assertEqual(outs["skipped_reason"], "inputs unchanged since abc1234")
+        self.assertEqual(outs["skipped_reason"], f"inputs unchanged since {self.REV}")
         self.assertEqual(outs["index_digest"], "")
         self.assertEqual(outs["subjects"], "[]")
-        self.assertIn("::notice::publish skipped: inputs unchanged since abc1234", r.stdout)
+        self.assertIn(f"::notice::publish skipped: inputs unchanged since {self.REV}", r.stdout)
+        for d in ("sha256:cur", "sha256:plat1"):
+            self.assertIn(f"cosign verify ghcr.io/d10scot/img@{d}", log, "the skip gate verifies the index and every platform digest")
+        self.assertIn("--certificate-github-workflow-repository D10Scot/hardened-images", log)
+        self.assertIn("--certificate-oidc-issuer https://token.actions.githubusercontent.com", log)
+        self.assertIn("publish-image\\.yml@(refs/heads/main|[0-9a-f]{40})$", log)
         self.assertEqual(summ.count("F1"), 2, "step summary names both fingerprints")
         for forbidden in ("index create", "image copy", "image import"):
             self.assertNotIn(forbidden, log, f"skip path wrote to the registry: {forbidden}")
+
+    def assert_not_skipped(self, name, log, r, outs, no_cosign=False, cosign_for=None, no_cosign_for=None):
+        self.assertNotEqual(outs.get("published"), "false", f"{name}: skipped although the gate must refuse")
+        self.assertNotIn("::notice::publish skipped", r.stdout, name)
+        if no_cosign:
+            self.assertNotIn("cosign", log, name)
+        if cosign_for:
+            self.assertIn(f"cosign verify ghcr.io/d10scot/img@{cosign_for}", log, name)
+        if no_cosign_for:
+            self.assertNotIn(f"cosign verify ghcr.io/d10scot/img@{no_cosign_for}", log, name)
+
+    def test_skip_gate_refuses_every_unverified_latest(self):
+        cases = {
+            "cosign fails on the index": (dict(COSIGN_FAIL_ON="@sha256:cur"), dict(cosign_for="sha256:cur", no_cosign_for="sha256:plat1")),
+            "cosign fails on a platform digest": (dict(COSIGN_FAIL_ON="@sha256:plat1"), dict(cosign_for="sha256:plat1")),
+            "no provenance on the index": (dict(FAKE_MISSING="https://slsa.dev/provenance/v1"), dict(no_cosign=True)),
+            "no signature referrer on the index": (dict(FAKE_MISSING="https://sigstore.dev/cosign/sign/v1"), dict(no_cosign=True)),
+            "no SBOM on a platform digest": (dict(FAKE_MISSING="https://cyclonedx.org/bom"), dict(cosign_for="sha256:cur", no_cosign_for="sha256:plat1")),
+            "latest and the version tag differ": (dict(FAKE_VER_DIGEST="sha256:other"), dict(no_cosign=True)),
+            "latest carries a platform this run does not build": (dict(FAKE_EXTRA_PLATFORM="1"), dict(no_cosign=True)),
+            "registry login for cosign fails": (dict(FAKE_LOGIN_FAIL="1"), dict(no_cosign=True)),
+            "revision annotation missing": (dict(rev=""), dict(no_cosign=True)),
+            "revision annotation short": (dict(rev="abc1234"), dict(no_cosign=True)),
+            "revision annotation not hex": (dict(rev="g" * 40), dict(no_cosign=True)),
+            "revision annotation with a newline injection": (dict(rev="a" * 40 + "\npublished=true"), dict(no_cosign=True)),
+        }
+        for name, (env, expect) in cases.items():
+            r, outs, log, _ = self.run_publish(matrix=self.ROW, **env)
+            self.assert_not_skipped(name, log, r, outs, **expect)
+
+    def test_changed_fingerprint_publishes_even_when_latest_is_fully_verifiable(self):
+        r, outs, log, _ = self.run_publish(matrix=self.ROW, fp="F2", have_fp="F1")
+        self.assert_not_skipped("changed fingerprint", log, r, outs, no_cosign=True)
+
+    def test_cosign_gate_is_only_installed_and_used_on_push(self):
+        step = next(s for s in self.PUBLISH["jobs"]["publish"]["steps"] if str(s.get("uses", "")).startswith("sigstore/cosign-installer@"))
+        self.assertEqual(step["if"], "${{ github.event_name == 'push' }}")
+        self.assertEqual(step["with"]["cosign-release"], "v3.1.4")
+        r, outs, log, _ = self.run_publish(event="schedule", fp="F1", have_fp="F1")
+        self.assertNotIn("cosign", log)
+        self.assertEqual(outs.get("published"), "true")
 
     def test_mutation_skip_check_after_the_import_loop_is_caught(self):
         s = _step(self.PUBLISH, "publish", PUSH_STEP)["run"]
@@ -1556,7 +1657,8 @@ class SkipPublishWiring(unittest.TestCase):
         late = s[:a] + s[b:]
         late = late.replace('prev=$(regctl image digest "$REPO:latest"', s[a:b] + 'prev=$(regctl image digest "$REPO:latest"', 1)
         r, _, _, _ = self.run_publish(matrix=self.ROW, script=late)
-        self.assertNotEqual(r.returncode, 0, "mutation sanity: a skip check placed after the import loop reaches the loop, which tags tmp-* images")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("sha256sum", r.stderr, "mutation sanity: a skip check placed after the import loop reaches the loop's first command (the archive hash), which precedes the tmp-* import")
 
     def test_push_with_changed_fingerprint_publishes_with_both_annotations(self):
         r, outs, log, _ = self.run_publish(fp="F2", have_fp="F1")
@@ -1589,7 +1691,7 @@ class SkipPublishWiring(unittest.TestCase):
 
     def test_mutation_skip_without_event_check_is_caught(self):
         s = _step(self.PUBLISH, "publish", PUSH_STEP)["run"].replace('[ "$EVENT" = push ] && ', "")
-        _, outs, _, _ = self.run_publish(event="schedule", script=s)
+        _, outs, _, _ = self.run_publish(event="schedule", script=s, matrix=self.ROW)
         self.assertEqual(outs.get("published"), "false", "mutation sanity: without the event check a schedule run would skip")
 
     def test_mutation_missing_annotation_flag_is_caught(self):
@@ -1672,6 +1774,8 @@ class VerifyFixtureOnSkip(unittest.TestCase):
                 "cosign": 'echo "cosign $*" >> "$STUB_LOG"',
                 "gh": 'echo "gh $*" >> "$STUB_LOG"; echo "[{\\"verificationResult\\":{\\"signature\\":{\\"certificate\\":{}}}}]"',
             })
+            for tool in ("docker", "cosign", "gh"):
+                self.assertEqual(shutil.which(tool, path=env["PATH"]), str(tmp / "bin" / tool), f"the fake {tool} must be the one that resolves")
             log = tmp / "log"
             log.write_text("")
             env.update(STUB_LOG=str(log), GH_TOKEN="t", IMAGE="ghcr.io/d10scot/hardened-fixture", DIGEST=digest, PUBLISHED=published)

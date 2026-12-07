@@ -149,12 +149,17 @@ context that the build can read is **not** ignored: a `COPY` or `ADD` without `-
 whose source is `.`, a directory holding it, the path or a glob matching it, or any
 `RUN --mount=type=bind` without `from=`, brings every ignorable context file it can reach
 back into the fingerprint. A construct the parser cannot read counts as consuming, and so does any tracked
-symlink inside the context. The Dockerfile, its `.dockerignore`, and the context's `.dockerignore`,
+symlink anywhere in the tree (with one present nothing is ignored, because a link can point into or out of the
+context). `.gitattributes` is never ignored (it changes checkout bytes). The Dockerfile, its `.dockerignore`, and the context's `.dockerignore`,
 `hardening.yaml`, `.trivyignore.yaml`, `.grype.yaml` and `tests/smoke.sh` are always included, whatever the list says.
 On a `push`, `publish` compares the fingerprint with the annotation
 `io.github.d10scot.inputs-fingerprint` on the index currently tagged `latest`. When they
-are equal it pushes nothing, reports `published=false` with a `skipped_reason`, and the
-`attest` job is skipped. A missing fingerprint, tag or annotation, a read error, or any
+are equal, and `latest` and the `<version>` tag are one digest, and the index and every platform digest of
+`latest` carry a cosign signature that verifies against this workflow's identity (`publish-image.yml` on
+`refs/heads/main` or a commit, certificate repository equal to the caller) plus provenance (and SBOM
+attestations on the platforms), it pushes nothing, reports `published=false` with a `skipped_reason`, and the
+`attest` job is skipped. The annotation alone is only a claim: any workflow in the image repo with package write
+can set it, and a failed `attest` leaves an unsigned `latest`; the verification closes both. A missing fingerprint, tag or annotation, a read error, or any
 other event (`schedule`, `workflow_dispatch`) publishes as before, so the weekly rebuild
 of section 11 is unaffected. A publish writes the annotations
 `io.github.d10scot.inputs-fingerprint` and `org.opencontainers.image.revision` (the

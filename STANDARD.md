@@ -156,8 +156,8 @@ On a `push`, `publish` compares the fingerprint with the annotation
 `io.github.d10scot.inputs-fingerprint` on the index currently tagged `latest`. When they
 are equal, and `latest` and the `<version>` tag are one digest, and the index and every platform digest of
 `latest` carry a cosign signature that verifies against this workflow's identity (`publish-image.yml` on
-`refs/heads/main` or a commit, certificate repository equal to the caller) plus provenance (and SBOM
-attestations on the platforms), it pushes nothing, reports `published=false` with a `skipped_reason`, and the
+`refs/heads/main` or a commit, certificate repository equal to the caller) plus verified provenance (and SPDX and CycloneDX
+attestations on the platforms), all read by the one digest `latest` had when checked, it pushes nothing, reports `published=false` with a `skipped_reason`, and the
 `attest` job is skipped. The annotation alone is only a claim: any workflow in the image repo with package write
 can set it, and a failed `attest` leaves an unsigned `latest`; the verification closes both. A missing fingerprint, tag or annotation, a read error, or any
 other event (`schedule`, `workflow_dispatch`) publishes as before, so the weekly rebuild

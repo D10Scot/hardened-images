@@ -1604,6 +1604,14 @@ class SkipPublishWiring(unittest.TestCase):
         for d in ("sha256:cur", "sha256:plat1"):
             self.assertIn(f"cosign verify ghcr.io/d10scot/img@{d}", log, "the skip gate verifies the index and every platform digest")
         self.assertIn("--certificate-github-workflow-repository D10Scot/hardened-images", log)
+        self.assertIn("--certificate-github-workflow-ref refs/heads/main --certificate-github-workflow-trigger push", log)
+        for d, types in (("sha256:cur", ("https://slsa.dev/provenance/v1",)), ("sha256:plat1", ("https://slsa.dev/provenance/v1", "https://spdx.dev/Document/v2.3", "https://cyclonedx.org/bom"))):
+            for ty in types:
+                self.assertIn(f"cosign verify-attestation ghcr.io/d10scot/img@{d} --type {ty}", log, "each required attestation is verified cryptographically")
+        self.assertEqual(log.count(":latest"), 1, "latest is resolved once; every later read is by digest")
+        for line in log.splitlines():
+            if line.startswith(("manifest get", "artifact list")):
+                self.assertIn("@sha256:", line.split()[2], f"read by tag after the digest was resolved: {line}")
         self.assertIn("--certificate-oidc-issuer https://token.actions.githubusercontent.com", log)
         self.assertIn("publish-image\\.yml@(refs/heads/main|[0-9a-f]{40})$", log)
         self.assertEqual(summ.count("F1"), 2, "step summary names both fingerprints")
@@ -1623,10 +1631,14 @@ class SkipPublishWiring(unittest.TestCase):
     def test_skip_gate_refuses_every_unverified_latest(self):
         cases = {
             "cosign fails on the index": (dict(COSIGN_FAIL_ON="@sha256:cur"), dict(cosign_for="sha256:cur", no_cosign_for="sha256:plat1")),
+            "signature (not attestation) fails on the index": (dict(COSIGN_FAIL_ON="verify ghcr.io/d10scot/img@sha256:cur"), dict(cosign_for="sha256:cur")),
+            "signature (not attestation) fails on a platform": (dict(COSIGN_FAIL_ON="verify ghcr.io/d10scot/img@sha256:plat1"), dict(cosign_for="sha256:plat1")),
             "cosign fails on a platform digest": (dict(COSIGN_FAIL_ON="@sha256:plat1"), dict(cosign_for="sha256:plat1")),
-            "no provenance on the index": (dict(FAKE_MISSING="https://slsa.dev/provenance/v1"), dict(no_cosign=True)),
-            "no signature referrer on the index": (dict(FAKE_MISSING="https://sigstore.dev/cosign/sign/v1"), dict(no_cosign=True)),
-            "no SBOM on a platform digest": (dict(FAKE_MISSING="https://cyclonedx.org/bom"), dict(cosign_for="sha256:cur", no_cosign_for="sha256:plat1")),
+            "no provenance referrer on the index": (dict(FAKE_MISSING="https://slsa.dev/provenance/v1"), dict()),
+            "attestation does not verify on the index": (dict(COSIGN_FAIL_ON="verify-attestation ghcr.io/d10scot/img@sha256:cur"), dict(cosign_for="sha256:cur")),
+            "attestation does not verify on a platform": (dict(COSIGN_FAIL_ON="verify-attestation ghcr.io/d10scot/img@sha256:plat1 --type https://cyclonedx.org/bom"), dict(cosign_for="sha256:plat1")),
+            "no SBOM on a platform digest": (dict(FAKE_MISSING="https://cyclonedx.org/bom"), dict(cosign_for="sha256:plat1")),
+            "signed only under a trigger that may not publish": (dict(COSIGN_FAIL_ON="--certificate-github-workflow-ref refs/heads/main"), dict(cosign_for="sha256:cur")),
             "latest and the version tag differ": (dict(FAKE_VER_DIGEST="sha256:other"), dict(no_cosign=True)),
             "latest carries a platform this run does not build": (dict(FAKE_EXTRA_PLATFORM="1"), dict(no_cosign=True)),
             "registry login for cosign fails": (dict(FAKE_LOGIN_FAIL="1"), dict(no_cosign=True)),
@@ -1642,6 +1654,11 @@ class SkipPublishWiring(unittest.TestCase):
     def test_changed_fingerprint_publishes_even_when_latest_is_fully_verifiable(self):
         r, outs, log, _ = self.run_publish(matrix=self.ROW, fp="F2", have_fp="F1")
         self.assert_not_skipped("changed fingerprint", log, r, outs, no_cosign=True)
+
+    def test_a_scheduled_or_dispatched_signature_is_accepted_after_push_fails(self):
+        r, outs, log, _ = self.run_publish(matrix=self.ROW, COSIGN_FAIL_ON="workflow-trigger push")
+        self.assertEqual(outs.get("published"), "false", r.stderr)
+        self.assertIn("--certificate-github-workflow-trigger schedule", log)
 
     def test_cosign_gate_is_only_installed_and_used_on_push(self):
         step = next(s for s in self.PUBLISH["jobs"]["publish"]["steps"] if str(s.get("uses", "")).startswith("sigstore/cosign-installer@"))

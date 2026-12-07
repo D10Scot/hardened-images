@@ -82,9 +82,27 @@
           # with package write on this repo can set it, and a failed attest leaves an unsigned latest. So before
           # skipping, latest must be the version tag's digest, have our signature, provenance and SBOMs on the index
           # and on every platform digest, with the signer identity of this workflow. Every uncertainty publishes.
+          # One verification of one digest with this workflow's signer identity. The SAN accepts publish-image.yml at
+          # refs/heads/main (a same-repo call) or at a 40-hex central commit (a cross-repo call, and a latest signed by an
+          # OLDER central commit is legitimate); the caller's ref must be refs/heads/main and the caller repository this
+          # one. cosign takes one trigger per flag, so the three triggers that may publish are tried in turn.
+          cfg="$RUNNER_TEMP/docker-cfg"
+          cosign_id() {
+            local sub=$1 ref=$2 trig; shift 2
+            for trig in push schedule workflow_dispatch; do
+              DOCKER_CONFIG="$cfg" cosign "$sub" "$ref" "$@" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@(refs/heads/main|[0-9a-f]{40})$' \
+                --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+                --certificate-github-workflow-ref refs/heads/main \
+                --certificate-github-workflow-trigger "$trig" >/dev/null 2>&1 && return 0
+            done
+            return 1
+          }
+          # $1 is the digest of latest, resolved ONCE by the caller; every read below is by that digest, never by the tag.
           verified_latest() {
-            local lat ver rows have want d dg types need t cfg="$RUNNER_TEMP/docker-cfg"
-            lat=$(regctl image digest "$REPO:latest") && ver=$(regctl image digest "$REPO:$VERSION") || return 1
+            local lat=$1 ver rows have want d dg types need t full line
+            ver=$(regctl image digest "$REPO:$VERSION") || return 1
             [ -n "$lat" ] && [ "$lat" = "$ver" ] || return 1
             rows=$(regctl manifest get "$REPO@$lat" --format '{{range .Manifests}}{{.Digest}} {{.Platform}}{{"\n"}}{{end}}') || return 1
             have=$(while read -r _ p; do echo "$p"; done <<<"$rows" | sort | tr '\n' ' ')
@@ -93,27 +111,33 @@
             mkdir -p "$cfg"
             printf '%s' "$GH_TOKEN" | DOCKER_CONFIG="$cfg" docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null || return 1
             for d in "$lat" $(while read -r dg _; do echo "$dg"; done <<<"$rows"); do
+              cosign_id verify "$REPO@$d" || { echo "cosign verify failed for $d"; return 1; }
+              # The referrer list is caller-writable, so it only names the exact predicate types to ask for; each one
+              # is then verified cryptographically (cosign matches the type inside the signed statement).
               types=$(regctl artifact list "$REPO@$d" --format '{{range .Descriptors}}{{index .Annotations "dev.sigstore.bundle.predicateType"}}{{"\n"}}{{end}}') || return 1
-              need=("https://sigstore.dev/cosign/sign" "https://slsa.dev/provenance")
+              need=("https://slsa.dev/provenance")
               [ "$d" = "$lat" ] || need+=("https://spdx.dev/Document" "https://cyclonedx.org/bom")
               for t in "${need[@]}"; do
-                [[ $'\n'"$types" == *$'\n'"$t"* ]] || { echo "no $t attestation on $d"; return 1; }
+                full=
+                while IFS= read -r line; do [[ "$line" == "$t"* ]] && { full=$line; break; }; done <<<"$types"
+                [ -n "$full" ] || { echo "no $t attestation on $d"; return 1; }
+                cosign_id verify-attestation "$REPO@$d" --type "$full" || { echo "verify-attestation $full failed for $d"; return 1; }
               done
-              DOCKER_CONFIG="$cfg" cosign verify "$REPO@$d" \
-                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-                --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@(refs/heads/main|[0-9a-f]{40})$' \
-                --certificate-github-workflow-repository "$GITHUB_REPOSITORY" >/dev/null 2>&1 || { echo "cosign verify failed for $d"; return 1; }
             done
           }
           if [ "$EVENT" = push ] && [ -n "$FINGERPRINT" ]; then
-            have_fp=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "io.github.d10scot.inputs-fingerprint"}}' 2>/dev/null || true)
-            rev=$(regctl manifest get "$REPO:latest" --format '{{index .Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)
+            lat=$(regctl image digest "$REPO:latest" 2>/dev/null || true)
+            have_fp=; rev=
+            if [ -n "$lat" ]; then
+              have_fp=$(regctl manifest get "$REPO@$lat" --format '{{index .Annotations "io.github.d10scot.inputs-fingerprint"}}' 2>/dev/null || true)
+              rev=$(regctl manifest get "$REPO@$lat" --format '{{index .Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)
+            fi
             if [ -n "$have_fp" ] && [ "$have_fp" = "$FINGERPRINT" ] && [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
-              if verified_latest; then
+              if verified_latest "$lat"; then
                 reason="inputs unchanged since $rev"
                 { echo "published=false"; echo "skipped_reason=$reason"; echo "index_digest="; echo "image_ref="; echo "subjects=[]"; } >> "$GITHUB_OUTPUT"
                 echo "::notice::publish skipped: $reason (inputs fingerprint $FINGERPRINT)"
-                { echo "### Publish skipped"; echo "- $reason"; echo "- inputs fingerprint of this push: \`$FINGERPRINT\`"; echo "- inputs fingerprint on \`$REPO:latest\`: \`$have_fp\`"; echo "- \`latest\` and \`$VERSION\` share one digest; signature, provenance and SBOMs verified on the index and every platform"; } >> "$GITHUB_STEP_SUMMARY"
+                { echo "### Publish skipped"; echo "- $reason"; echo "- inputs fingerprint of this push: \`$FINGERPRINT\`"; echo "- inputs fingerprint on \`$REPO@$lat\`: \`$have_fp\`"; echo "- \`latest\` and \`$VERSION\` are \`$lat\`; signature, provenance and SBOM attestations verified on the index and every platform"; } >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
               echo "::notice::inputs fingerprint matches latest but latest is not verifiably ours and complete; publishing"

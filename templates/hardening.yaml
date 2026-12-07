@@ -1,0 +1,21 @@
+# Skeleton written once by `scripts/render.py init`. Replace every marker of the form angle-bracket FILL colon;
+# `render.py repo` refuses while any remain. Key order and meaning: STANDARD 9.2.
+# KD-023: hosts declared under egress.build are checked by C07 but not yet applied to the build allowlist.
+mode: S
+user: "65532:65532"
+read_only: true
+writable:
+  - {path: /tmp, type: tmpfs, options: "size=64m,mode=1777"}
+cap_add: []
+ports: [<FILL: app port >= 1024>]
+smoke:
+  ready:
+    http: "<FILL: readiness URL, or replace with tcp|log>"
+    expect_status: 200
+  timeout_seconds: 90
+  env: {TZ: Etc/UTC}
+egress:
+  build:
+    - {host: "<FILL: dependency host>", reason: "<FILL: why>"}
+build_bases: []
+exceptions: []

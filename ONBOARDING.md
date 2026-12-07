@@ -1,0 +1,249 @@
+# Onboarding an image repository
+
+The per-image checklist (PLAN D2). One image, one repository `D10Scot/<app>-hardened`, one pass through
+steps 1 to 8. Normative rules are in [STANDARD.md](STANDARD.md); this file is the order of operations and the
+exact commands with their expected output.
+
+Rules for every step:
+
+- Builds run in GitHub Actions only. Nothing here builds an image locally.
+- Every command is anchored to a workspace variable. Set it once per shell: `W=<your workspace dir>`.
+  Set `A=<app>` per block (for example `A=traefik`).
+- Every `gh` call carries `--repo` (or a full API path), so a fork can never resolve to the wrong tracker.
+- **Owner** is a human with organisation admin. **Agent** is the session working in the image repository.
+- For the ten existing stub repositories steps 2 and 3 are verify-only (done 2026-11-30): run the readbacks,
+  change nothing.
+
+## Step 1 Choose the mode (agent proposes, owner approves)
+
+- **S** (source build) is the default.
+- **W** (verify-and-wrap) only if `dhi.io/<app>` exists and a rebuild adds nothing.
+- **R** (repackage a verified binary) only if the source cannot be built.
+
+The written reason becomes `--mode-reason` and `docs/SLSA.md`. Check whether a Docker Hardened Image exists
+(needs `docker login dhi.io`):
+
+```bash
+A=<app>
+docker buildx imagetools inspect dhi.io/${A}:latest
+```
+
+Exists: a manifest list is printed. Absent: `not found` or `unauthorized`.
+
+Gate (KD-023): if the build fetches from any host other than `github.com` or `proxy.golang.org` (npm, NuGet and
+so on), stop until KD-023 is fixed. The build allowlist is the central baseline; declared `egress.build` hosts
+are checked but not yet applied. Ready now: forward-auth, unpackerr, and traefik if Mode S.
+
+## Step 2 Repository, settings, secrets (owner)
+
+Readback (agent), expected output after each command:
+
+```bash
+A=<app>
+gh api repos/D10Scot/${A}-hardened --jq '{allow_auto_merge,allow_squash_merge,allow_merge_commit,allow_rebase_merge,delete_branch_on_merge,ss:.security_and_analysis.secret_scanning.status,pp:.security_and_analysis.secret_scanning_push_protection.status}'
+```
+
+```
+{"allow_auto_merge":true,"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false,"delete_branch_on_merge":true,"ss":"enabled","pp":"enabled"}
+```
+
+```bash
+gh api repos/D10Scot/${A}-hardened/actions/permissions/workflow
+# {"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}
+gh api repos/D10Scot/${A}-hardened/private-vulnerability-reporting
+# {"enabled":true}
+gh secret list --repo D10Scot/${A}-hardened
+# DHI_TOKEN and DHI_USERNAME listed
+```
+
+New repositories only (owner):
+
+```bash
+A=<app>
+gh repo create D10Scot/${A}-hardened --public
+gh api -X PATCH repos/D10Scot/${A}-hardened -F allow_auto_merge=true -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true -f 'security_and_analysis[secret_scanning][status]=enabled' -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled'
+gh api -X PUT repos/D10Scot/${A}-hardened/actions/permissions/workflow -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
+gh api -X PUT repos/D10Scot/${A}-hardened/private-vulnerability-reporting
+gh secret set DHI_USERNAME --repo D10Scot/${A}-hardened
+gh secret set DHI_TOKEN --repo D10Scot/${A}-hardened
+```
+
+Each `gh secret set` prompts for the value; expected `✓ Set Actions secret DHI_TOKEN for D10Scot/<app>-hardened`.
+
+Fleet App: installed on all ten existing repositories (KD-008). For a new repository (owner, UI): organisation
+settings, GitHub Apps, `d10scot-fleet-conformance`, Configure, Repository access, add the repository.
+
+GHCR name collision (owner; needs `gh auth refresh -s read:packages`):
+
+```bash
+gh api orgs/D10Scot/packages/container/${A}
+```
+
+Expected: HTTP 404 (name free), or `.repository.full_name == "D10Scot/<app>-hardened"`. Anything else: stop,
+the first push would fail with 403.
+
+## Step 3 Ruleset (owner; verify only for the ten)
+
+Readback:
+
+```bash
+A=<app>
+gh api repos/D10Scot/${A}-hardened/rulesets --jq '.[].id' | xargs -I{} gh api repos/D10Scot/${A}-hardened/rulesets/{} --jq '{name,enforcement,bypass_actors,checks:[.rules[]|select(.type=="required_status_checks").parameters.required_status_checks[]|"\(.context)@\(.integration_id)"],types:[.rules[].type]}'
+```
+
+```
+{"name":"main-protection","enforcement":"active","bypass_actors":[],"checks":["pr / result@15368","lint / result@15368"],"types":["deletion","non_fast_forward","required_linear_history","pull_request","required_status_checks"]}
+```
+
+Create (new repositories), with `gh api -X POST repos/D10Scot/${A}-hardened/rulesets --input - <<'JSON'` and this body:
+
+### Ruleset
+
+```json
+{"name":"main-protection","target":"branch","enforcement":"active","bypass_actors":[],
+ "conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},
+ "rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"required_linear_history"},
+  {"type":"pull_request","parameters":{"required_approving_review_count":0,"dismiss_stale_reviews_on_push":true,"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":true,"allowed_merge_methods":["squash"]}},
+  {"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"do_not_enforce_on_create":false,"required_status_checks":[{"context":"pr / result","integration_id":15368},{"context":"lint / result","integration_id":15368}]}}]}
+```
+
+End the command with a line containing only `JSON`. The check names follow STANDARD 16 (`<caller job> / <called
+job>`) and are PROVISIONAL until step 5 reads them from a real pull request.
+
+## Step 4 Fill the templates (agent)
+
+The tag is the pin every caller carries. Pending owner decision: the tag value and when it is created
+(`v0.1.0` is expected; no tag exists yet, so no repository can be onboarded until the owner creates one).
+
+```bash
+W=<your workspace dir>
+A=<app>
+T=v0.1.0   # pending owner decision
+SHA=$(gh api repos/D10Scot/hardened-images/commits/$T --jq .sha)
+git clone https://github.com/D10Scot/hardened-images "$W/_central-$T"
+git -C "$W/_central-$T" checkout --quiet "$SHA"
+python3 -m venv "$W/_central-$T/.venv"
+"$W/_central-$T/.venv/bin/pip" install --quiet --require-hashes -r "$W/_central-$T/checker/requirements.txt"
+git clone https://github.com/D10Scot/${A}-hardened "$W/${A}-hardened"
+"$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/scripts/render.py" init --out "$W/${A}-hardened"
+```
+
+1. Fill `hardening.yaml` (STANDARD 9.2): replace every `<FILL: ...>` marker.
+2. Write the `Dockerfile` following `fixture/Dockerfile` (STANDARD 6 and 9.1, licence notices, the exact annotation
+   and `ARG` form). Base pins come from `scripts/pin.sh image dhi.io/<name>:<tag>`. `APP_COMMIT` comes from
+   `git ls-remote https://github.com/<o>/<r> "refs/tags/<V>^{}" "refs/tags/<V>"` (use the peeled `^{}` line if present).
+3. Render (refuses on an unpinned or dirty central checkout, an unfilled marker, a C07 finding, or an unknown
+   placeholder; a refused render writes nothing):
+
+```bash
+"$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/scripts/render.py" repo --out "$W/${A}-hardened" --image ${A} --upstream <o>/<r> --sha $SHA --tag $T --licence <SPDX of the stub LICENSE> --mode-reason "<step 1 text>"
+```
+
+Modes R and W also need `--upstream-assurance "<single line>"`. Existing files classed `seed` (README, SECURITY,
+SLSA, known-defects, ignore files, LICENSE) are never overwritten unless `--force-seeds`; the `canonical` files
+(callers, `renovate.json`, `docs/VERIFY.md`) are rewritten every time.
+
+4. Check:
+
+```bash
+GH_TOKEN=$(gh auth token) "$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/checker/check.py" --repo "$W/${A}-hardened" --online
+```
+
+Expected last line: `checker: 0 finding(s), 0 unverifiable`.
+
+## Step 5 First PR green (agent opens, owner merges)
+
+```bash
+W=<your workspace dir>
+A=<app>
+git -C "$W/${A}-hardened" switch -c onboard/initial
+git -C "$W/${A}-hardened" add -A
+```
+
+Write the commit message to a file, then commit in a separate call:
+
+```bash
+git -C "$W/${A}-hardened" commit -F "$W/${A}-commit-msg.txt"
+git -C "$W/${A}-hardened" push -u origin onboard/initial
+gh pr create --repo D10Scot/${A}-hardened --base main --fill
+gh api repos/D10Scot/${A}-hardened/commits/<head sha>/check-runs --jq '.check_runs[]|"\(.name) \(.app.id) \(.conclusion)"'
+```
+
+Expected: `pr / result 15368 success` and `lint / result 15368 success`. If the names differ, stop: the owner edits the
+ruleset and a central PR changes STANDARD 12.2 and the `check.py` C12 default. For the first repository only,
+record the names (C1 sample) in the central repository through a docs PR. Owner merges:
+
+```bash
+gh pr merge <n> --repo D10Scot/${A}-hardened --squash --auto
+```
+
+## Step 6 First publish and observed-L3 verify (agent and owner for GHCR)
+
+This is the first cross-repository observation of KD-007, KD-003 and the KD-004 rescan form. On an identity
+failure stop and escalate; never work around it.
+
+```bash
+A=<app>
+gh run list --repo D10Scot/${A}-hardened --workflow build.yml --branch main --limit 1
+gh run watch <id> --repo D10Scot/${A}-hardened
+```
+
+Expected: `main / result` success, and the step "Assert the central checkout identity (T7)" passes.
+
+Owner: make the package public at `https://github.com/orgs/D10Scot/packages/container/<app>/settings`. Readback:
+
+```bash
+gh api orgs/D10Scot/packages/container/${A} --jq '{visibility,repo:.repository.full_name}'
+# {"visibility":"public","repo":"D10Scot/<app>-hardened"}
+docker logout ghcr.io
+docker buildx imagetools inspect ghcr.io/d10scot/${A}:latest
+# an index with amd64 and arm64
+```
+
+Run the three commands in `docs/VERIFY.md` verbatim: `cosign verify` exits 0 printing
+`Verification for ghcr.io/d10scot/<app>@sha256:...`; both `gh attestation verify` calls print
+`✓ Verification succeeded!`.
+
+Negatives, each must fail: `cosign verify` with `--certificate-github-workflow-repository D10Scot/wrong`, and
+`gh attestation verify` with `--signer-workflow D10Scot/wrong/.github/workflows/x.yml`.
+
+First repository only (C1 capture): `gh attestation verify ... --format json --jq '.[0].verificationResult.signature.certificate|keys'`,
+then record the SAN, issuer, source repository and ref, and runner environment. Do not use `cosign -o json .optional`
+(KD-020).
+
+Rescan and fleet:
+
+```bash
+gh label create cve --repo D10Scot/${A}-hardened --color B60205 --description "Fixable HIGH/CRITICAL from the weekly rescan"
+gh workflow run rescan.yml --repo D10Scot/${A}-hardened
+gh workflow run fleet.yml --repo D10Scot/hardened-images
+```
+
+Expected: the rescan run succeeds; the fleet summary judges `<app>-hardened` with 0 findings and the 3 KD-022
+unverifiable items, and opens no `[fleet]` issue.
+
+## Step 7 Update docs/SLSA.md (agent; pending owner decision: the observed-claim wording)
+
+Change the claim line in both `docs/SLSA.md` and `README.md` to identical text (C01):
+
+```
+- **SLSA claim:** SLSA Build L3 (observed): `ghcr.io/d10scot/<app>@sha256:<64hex>` verified <YYYY-MM-DD> with `cosign verify` and `gh attestation verify --signer-workflow D10Scot/hardened-images/.github/workflows/publish-image.yml` (see docs/VERIFY.md).
+```
+
+C10 needs `SLSA Build L3 (observed)`, a digest and a date. Add the DHI VSA level per base from the `verify-bases` job
+summary. Docs-only pull request.
+
+## Step 8 Renovate (owner; pending owner decision: whether and when to enable it per repository)
+
+Install the Mend Renovate app on the repository and supply the DHI credentials (OD-2) in developer.mend.io.
+`dhi.io` hostRules are missing from the shared preset (a known defect), so the Dependency Dashboard shows `dhi.io`
+lookup failures until that is resolved (KD-026).
+
+```bash
+gh issue list --repo D10Scot/${A}-hardened --search "Dependency Dashboard in:title"
+```
+
+Expected after the next Monday window: one issue, and no `Action Required: Fix Renovate Configuration` issue.
+
+When Renovate bumps the central SHA, re-render the callers from the new SHA if the templates changed (C05). That is a
+human-reviewed pull request (`needs-review`).

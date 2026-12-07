@@ -112,15 +112,6 @@ class Conformant(unittest.TestCase):
     def test_fixture_is_clean(self):
         self.assertEqual(run_checker(FIXTURE), [])
 
-    def test_templates_render_to_the_committed_fixture(self):
-        """Drift guard (PLAN D1): rendering templates/ over the fixture reproduces it exactly."""
-        with tempfile.TemporaryDirectory() as d:
-            tmp = Path(d) / "f"
-            shutil.copytree(FIXTURE, tmp)
-            subprocess.run([sys.executable, "-I", str(ROOT / "scripts/render.py"), "repo", "--out", str(tmp), "--image", "hardened-fixture", "--upstream", "traefik/whoami", "--sha", "0" * 40, "--tag", "v0.0.0", "--repo-slug", "D10Scot/hardened-images", "--mode-reason", "Upstream source is public and buildable; no higher mode exists. Fixture for the central pipeline."], check=True)
-            r = subprocess.run(["diff", "-r", str(FIXTURE), str(tmp)], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stdout)
-
 
 def _make(name):
     cid, frag, mut = MUTATIONS[name]

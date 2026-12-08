@@ -3,6 +3,7 @@
 
 Subcommands (the workflow calls these; the pure functions are unit-tested in checker/tests/test_fleet.py):
   discover  list public org repos named *-hardened, split into onboarded / not onboarded, emit the matrix
+            (--title sets the step-summary heading; .github/workflows/renovate.yml reuses this for its matrix)
   filter    keep only the finding ids this target is judged on, write one result file
   plan      compare results with open `fleet` issues and say what to open, update or close
 Reads GH_TOKEN from the environment (never printed).
@@ -153,7 +154,7 @@ def cmd_discover(a) -> int:
     repos = list_org_repos(token)
     onboarded = {r["full_name"] for r in repos if is_candidate(r) and has_marker(r["full_name"], token)}
     sel = select_targets(repos, onboarded)
-    lines = ["## Fleet conformance targets", "", f"Checked: {', '.join(m['slug'] for m in sel['include'])}", "",
+    lines = [f"## {a.title}", "", f"Checked: {', '.join(m['slug'] for m in sel['include'])}", "",
              f"Not onboarded (no `{MARKER}` at the default branch root; reported, not a failure): {', '.join(sel['not_onboarded']) or 'none'}", ""]
     print("\n".join(lines))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -201,7 +202,9 @@ def cmd_plan(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("discover").set_defaults(fn=cmd_discover)
+    d = sub.add_parser("discover")
+    d.add_argument("--title", default="Fleet conformance targets")
+    d.set_defaults(fn=cmd_discover)
     f = sub.add_parser("filter")
     for k in ("repo", "slug", "ids", "input", "output"):
         f.add_argument(f"--{k}", required=True)

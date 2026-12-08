@@ -81,6 +81,9 @@ Each `gh secret set` prompts for the value; expected `✓ Set Actions secret DHI
 Fleet App: installed on all ten existing repositories (KD-008). For a new repository (owner, UI): organisation
 settings, GitHub Apps, `d10scot-fleet-conformance`, Configure, Repository access, add the repository.
 
+Renovate App: also add the repository to the `d10scot-renovate` installation (same path, Configure, Repository access; step 8).
+The central `renovate.yml` finds the repo on its own once `hardening.yaml` is on the default branch.
+
 GHCR name collision (owner; needs `gh auth refresh -s read:packages`):
 
 ```bash
@@ -256,18 +259,67 @@ Change the claim line in both `docs/SLSA.md` and `README.md` to identical text (
 C10 needs `SLSA Build L3 (observed)`, a digest and a date. Add the DHI VSA level per base from the `verify-bases` job
 summary. Docs-only pull request.
 
-## Step 8 Renovate (owner; pending owner decision: whether and when to enable it per repository)
+## Step 8 Renovate (owner; self-hosted, STANDARD 10.6)
 
-Install the Mend Renovate app on the repository and supply the DHI credentials (OD-2) in developer.mend.io.
-`dhi.io` hostRules are missing from the shared preset (a known defect), so the Dependency Dashboard shows `dhi.io`
-lookup failures until that is resolved (KD-026).
+Renovate runs from the central `renovate.yml` as the org-owned GitHub App `d10scot-renovate`. Nothing is installed per
+repository except the App's access: add the repository to the installation (step 2). The repository needs its
+`renovate.json` from the template (step 4), and the `DHI_USERNAME` / `DHI_TOKEN` secrets are read from the central repo.
+Phase 1 is a dry-run, so no pull request appears until the central dry-run line is removed (PLAN D4).
+
+One-time owner setup (once for the whole fleet, not per image). Expected outputs marked `unsampled` have not been
+observed; if one differs, stop and report it.
+
+1. Create the App (UI: organisation settings, Developer settings, GitHub Apps, New). Name `d10scot-renovate`, only on this
+   account, webhook off. Permissions: Metadata read; Contents write; Pull requests write; Issues write; Workflows write;
+   Commit statuses write; Checks read; everything else none. Install it on `hardened-images` and the ten `*-hardened`
+   repositories. Generate a private key and note the client id. Readback:
+
+```bash
+gh api 'users/d10scot-renovate[bot]' --jq '{login,type}'
+# {"login":"d10scot-renovate[bot]","type":"Bot"}   (unsampled)
+```
+
+2. Create the environment, limited to `main`:
+
+```bash
+gh api -X PUT repos/D10Scot/hardened-images/environments/renovate -F can_admins_bypass=false -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true' --jq .name
+# renovate   (unsampled)
+gh api -X POST repos/D10Scot/hardened-images/environments/renovate/deployment-branch-policies -f name=main -f type=branch --jq '{name,type}'
+# {"name":"main","type":"branch"}   (unsampled)
+```
+
+3. Store the App secrets in the environment (each command prompts or reads the key; `W` is your workspace directory,
+   `<downloaded-key>` the file GitHub gave you), then delete the key file:
+
+```bash
+gh secret set RENOVATE_APP_CLIENT_ID --env renovate --repo D10Scot/hardened-images
+# prompts for the value; expected: ✓ Set Actions secret RENOVATE_APP_CLIENT_ID for environment renovate on D10Scot/hardened-images   (unsampled)
+W=<your workspace dir>
+gh secret set RENOVATE_APP_PRIVATE_KEY --env renovate --repo D10Scot/hardened-images < "$W/<downloaded-key>.pem"
+rm "$W/<downloaded-key>.pem"
+```
+
+4. Readbacks:
+
+```bash
+gh secret list --env renovate --repo D10Scot/hardened-images
+# RENOVATE_APP_CLIENT_ID and RENOVATE_APP_PRIVATE_KEY listed   (unsampled)
+gh secret list --repo D10Scot/hardened-images
+# DHI_TOKEN and DHI_USERNAME listed (repository level, read by the renovate job)
+gh workflow run renovate.yml --repo D10Scot/hardened-images -f log_level=debug
+```
+
+Expected after the dispatch run: `renovate / result` success; the log shows `DRY-RUN` lines such as `Would create branch`;
+no `Action Required: Fix Renovate Configuration`, no 403. A 403 names the missing App scope: add it only through a
+reviewed pull request.
 
 ```bash
 A=<app>
 gh issue list --repo D10Scot/${A}-hardened --search "Dependency Dashboard in:title"
 ```
 
-Expected after the next Monday window: one issue, and no `Action Required: Fix Renovate Configuration` issue.
+Expected after phase 2 and the next Monday window: one issue, and no `Action Required: Fix Renovate Configuration` issue.
+In the dry-run phase the dashboard is not written.
 
 When Renovate bumps the central SHA, re-render the callers from the new SHA if the templates changed (C05). That is a
 human-reviewed pull request (`needs-review`).

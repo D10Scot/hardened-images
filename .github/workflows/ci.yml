@@ -75,6 +75,9 @@ jobs:
       - name: Renovate config validator (preset and this repo's own config)
         run: |
           docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint renovate-config-validator "$RENOVATE_IMAGE" --strict --no-global renovate/image.json renovate.json
+      - name: Renovate global config validator (renovate/global.js; dummy credentials, the file only reads them)
+        run: |
+          docker run --rm -e DHI_USERNAME=x -e DHI_TOKEN=x -v "$PWD:/w:ro" -w /w --entrypoint renovate-config-validator "$RENOVATE_IMAGE" --strict renovate/global.js
 
   fixture:
     if: github.event_name == 'pull_request'

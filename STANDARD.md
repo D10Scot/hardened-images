@@ -685,12 +685,15 @@ captures them, with depType `component` and the same automerge policy as `app`.
 
 ### 10.4 Credentials for `dhi.io`
 
-Renovate needs `hostRules` for `dhi.io` with a read-only token. The Mend-hosted app
-does not read GitHub repo secrets, and no longer reads encrypted secrets from config
-files. Secrets go in the Credentials section of the org settings at developer.mend.io,
-which needs admin rights (Renovate docs `mend-hosted/credentials.md`, checked
-2026-11-29). The config references them as `{{ secrets.DHI_TOKEN }}`. **User action**, see
-the open decision OD-2.
+Renovate needs `hostRules` for `dhi.io` with a read-only token. Renovate runs in
+GitHub Actions (section 10.6), so the token is the existing repository secret pair
+`DHI_USERNAME` / `DHI_TOKEN`, read in the `renovate` job only. `renovate/global.js`
+is the self-hosted global config: it sets one `hostRules` entry (`hostType: docker`,
+`matchHost: dhi.io`) from `process.env.DHI_USERNAME` and `process.env.DHI_TOKEN`, and
+reads nothing else from the environment. The workflow's `env-regex` lets exactly those
+two variables, `LOG_LEVEL`, `RENOVATE_REPOSITORIES` and `RENOVATE_DRY_RUN` into the
+Renovate container, and `detectHostRulesFromEnv` is `false`. There is no Mend app, no
+Mend portal and no secret in any config file. OD-2 is superseded (section 15).
 
 ### 10.5 Decided (2026-12-03): no release-age wait for `dhi.io`
 
@@ -713,6 +716,55 @@ risk, and every new DHI digest must pass the section 6.3 gate (signed L3 provena
 a PASSED VSA), then our full scan and smoke gate, before it merges. Automerge is kept.
 Configured but unobserved: no image repo runs Renovate yet (KD-009).
 
+### 10.6 Runner: self-hosted Renovate (decided 2026-12-08)
+
+`.github/workflows/renovate.yml` in this repo runs Renovate for this repo and for every
+public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
+`scripts/fleet.py discover`), one matrix job per repo, `max-parallel: 3`.
+
+- **App.** The org-owned GitHub App `d10scot-renovate` (only this account, webhook off)
+  is installed on this repo and on each image repo. Permissions: Metadata read; Contents
+  write; Pull requests write; Issues write; Workflows write; Commit statuses write;
+  Checks read. Administration, Dependabot alerts, Merge queues and org Members: none.
+  This set is a trimmed guess: the first real run tests it, and a scope is added only by
+  a reviewed PR that names the 403 it fixes. `platformCommit: enabled` makes the commits
+  GitHub-signed API commits, and `gitAuthor` is unset.
+- **Key and environment.** The App's client id and private key are secrets of the GitHub
+  environment `renovate`, whose deployment branch policy allows only `main`, with no
+  required reviewers and `can_admins_bypass: false`. The workflow triggers are
+  `schedule` and `workflow_dispatch` only, so a pull request can never reach the key.
+  Each matrix job mints an installation token with `actions/create-github-app-token`,
+  scoped to the one repo it works on, with explicit `permission-*` inputs, valid under
+  60 minutes. The `renovate` job's own `GITHUB_TOKEN` is `contents: read`.
+- **Risk (KD-027, accepted).** `Workflows: write` is needed to bump action SHAs and the
+  central workflow SHA in workflow files. With 0-approval rulesets, the key is
+  effectively "merge to `main`" across every installed repo. Mitigations: the key lives
+  only in the `main`-only environment; tokens are per repo and short-lived; PRs that
+  touch workflows or actions are never automerged; the weekly fleet job checks the
+  central SHA (C03) and the repo settings (C12) of every onboarded image repo.
+- **The Renovate process.** `renovatebot/github-action`, pinned by commit SHA, runs the
+  digest-pinned `RENOVATE_IMAGE` (the same pin as `ci.yml`; a test asserts byte equality)
+  with `configurationFile: renovate/global.js`. The action is given no Docker socket,
+  command file or network and no extra volumes (its default `/tmp:/tmp` mount stays), and
+  the runner's OIDC and cache variables never reach the container.
+- **Tool-image pins on GHCR (KD-028).** GHCR gives Renovate no release timestamps, so
+  under `timestamp-required` the `*_IMAGE` pins of `ghcr.io` tools (zizmor, gitleaks,
+  osv-scanner, regctl, Renovate itself) would be held forever. Decided 2026-12-08: a narrow
+  `packageRules` entry in this repo's `renovate.json` (`matchManagers: ["custom.regex"]`,
+  `matchDatasources: ["docker"]`, `matchPackageNames: ["ghcr.io/**"]`) sets
+  `minimumReleaseAgeBehaviour: "timestamp-optional"` and `automerge: false`. The cooldown
+  is **not enforced** for these pins, so a human reviews every bump instead. Everything
+  else keeps `timestamp-required`, and the image repos' preset is unchanged.
+- **Cadence.** `37 0-2 * * 1` (three tries inside the preset's `before 6am on monday`)
+  and `37 6 * * *` (daily rebases and dashboard refresh: `updateNotScheduled` defaults to
+  `true`, so existing PRs are updated outside the window while new branches wait for it).
+  Runs are serialised (`concurrency: renovate`, no cancel).
+- **Phases.** Phase 1 (first merge) sets `RENOVATE_DRY_RUN: full`: Renovate logs what it
+  would do and changes nothing. Phase 2, a separate reviewed PR, deletes that line (and
+  the test that pins it). Phase 3 moves harden-runner from `audit` to `block` after its
+  egress is sampled. Verified so far: config validity only. Not exercised: the App, the
+  environment and any run (KD-009).
+
 ---
 
 ## 11. Schedules
@@ -722,7 +774,7 @@ Configured but unobserved: no image repo runs Renovate yet (KD-009).
 | Rebuild | `build.yml` `schedule` | weekly, Mon 03:00 UTC | Runs the full pipeline from `main`, then publishes and records the reproducibility comparison (4.6). |
 | Rescan | `rescan.yml` `schedule` | weekly, Mon 05:00 UTC, plus `workflow_dispatch` | Runs section 5 and opens or closes `cve` issues. |
 | Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online plus C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
-| Renovate | Mend app | `schedule: ["before 6am on monday"]` in the preset | Opens bump PRs. |
+| Renovate | `renovate.yml` in this repo, `schedule` | Mon 00:37, 01:37 and 02:37 UTC (the preset's `schedule: ["before 6am on monday"]` gates new branches), daily 06:37 UTC for rebases, plus `workflow_dispatch` | Opens bump PRs in this repo and every onboarded image repo, as the `d10scot-renovate` App (10.6). Phase 1 is dry-run. |
 
 ---
 
@@ -877,6 +929,10 @@ The central repo is held to the same standard as the image repos, adapted to it.
   the fixture (`ghcr.io/d10scot/hardened-fixture`), then runs the section 8.3
   verification commands against the published digest, with the central repo as source
   repo. So publish, sign and attest are exercised and verified before any release tag.
+- `renovate.yml` is the one workflow that holds an App key able to write (10.6, KD-027).
+  Its `renovate` job is the only job in the `renovate` environment, and the checker tests
+  pin its permissions, token scope, action inputs and `env-regex`. `renovate/global.js`
+  is validated in CI by the pinned Renovate image's `renovate-config-validator`.
 - Tags are cut only from `main`, and the release notes list input or output changes.
 - `docs/known-defects.md` exists here too.
 
@@ -887,7 +943,7 @@ The central repo is held to the same standard as the image repos, adapted to it.
 | ID | Item | Default until decided |
 | --- | --- | --- |
 | OD-1 | `dhi.io` digest release age (10.5) | DECIDED 2026-12-03: no release-age wait for `dhi.io`; all else 7 days. |
-| OD-2 | The Mend-hosted Renovate app needs the DHI token in the Mend portal's org secrets (10.4). | Renovate cannot look up `dhi.io` until the user adds it. |
+| OD-2 | The Mend-hosted Renovate app needs the DHI token in the Mend portal's org secrets (10.4). | SUPERSEDED 2026-12-08: Renovate is self-hosted in GitHub Actions (10.6) and reads the `DHI_*` repo secrets. No Mend app or portal. |
 | OD-3 | A permanent canary caller repo is needed to sample identities across repos (PLAN C1). The proposed name, `D10Scot/canary-hardened`, does not follow the `<app>-hardened` naming rule. Alternative: use the first real image repo as the sample. | Use the first real image repo. No extra repo. |
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |
 | A-1 | The SAN and check-name shapes in 8.2 and 12.2 are PROVISIONAL, and so is the nested `./` resolution in section 4. | Confirmed in PLAN C1. |

@@ -272,7 +272,7 @@ Rendering the templates for the fixture must give a C01–C11 clean result.
 5. Make the first PR green.
 6. Make the first publish and run the observed-L3 verify.
 7. Update `docs/SLSA.md`.
-8. The user installs Renovate.
+8. Renovate: the `d10scot-renovate` App is installed on the repo and the repo is in discovery.
 
 The image-repo workflow (separate agent sessions per image) consumes this checklist.
 
@@ -283,12 +283,18 @@ repos' rulesets may need a token. Sample whether `GITHUB_TOKEN` can read other p
 repos' rulesets. If it cannot, record this as a known defect and a user decision. Do
 not add a PAT silently.
 
+**D4. Self-hosted Renovate** (STANDARD 10.4, 10.6; KD-027, KD-028). Three phases, one reviewed PR each.
+
+- Phase 1 (dry-run): `renovate.yml`, `renovate/global.js`, the config validator in `ci.yml` and the checker tests. `RENOVATE_DRY_RUN: full`. Owner then creates the App and the `renovate` environment (ONBOARDING step 8) and dispatches a run with `log_level: debug`. Expect `DRY-RUN` and `Would create branch` lines, no config-validation errors, no 403s. If a single-repo token cannot fetch the public central preset, add `hardened-images` to the token's `repositories`.
+- Phase 2 (real): delete the `RENOVATE_DRY_RUN` line and the test that pins it.
+- Phase 3 (block): switch harden-runner to `block` with an allowlist from the sampled egress.
+
 ---
 
 ## Dependencies on the user (also returned as user_actions)
 
 - **OD-1:** DECIDED 2026-12-03: no release-age wait for `dhi.io` (STANDARD 10.5).
-- **OD-2:** add the DHI token to the Mend Renovate org secrets when Renovate is installed.
+- **OD-2:** SUPERSEDED 2026-12-08: Renovate is self-hosted in GitHub Actions and reads the `DHI_*` repo secrets (D4, STANDARD 10.6). No Mend app or portal.
 - **OD-4:** vulnerability DB source: upstream (the default) or docker-ansible's private
   `ghcr.io/d10scot/trivy-db` mirror, made public or shared.
 - **OD-3:** confirm the identity sample (C1) runs on the first image repo rather than on

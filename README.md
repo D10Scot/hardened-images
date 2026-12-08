@@ -13,6 +13,8 @@ attest only run from `main` and have been observed once, same-repo (see [docs/kn
 | `.github/workflows/lint-image.yml`, `rescan-image.yml` | Reusable lint and weekly rescan for image repos. |
 | `checker/` | Conformance checker C01 to C12 with a mutation test per check (`python -I -m unittest discover -s checker/tests`). |
 | `renovate/image.json` | Shared Renovate preset. |
+| `renovate/global.js` | Self-hosted Renovate global config (the `dhi.io` hostRule from env, no secrets in the file). |
+| `.github/workflows/renovate.yml` | Self-hosted Renovate as the `d10scot-renovate` GitHub App for this repo and every onboarded image repo (STANDARD 10.6). Phase 1: dry-run. |
 | `templates/` | Canonical caller workflows (class `canonical`, rewritten on every render) and doc skeletons (class `seed`, written once). `scripts/render.py init\|repo\|verify` renders them; `scripts/render-verify.sh <app>` prints `docs/VERIFY.md`. |
 | [ONBOARDING.md](ONBOARDING.md) | The per-image checklist, steps 1 to 8, with exact commands and expected output. |
 | `fixture/` | A conformant Mode S image repo (traefik/whoami) built by this repo's own CI. |

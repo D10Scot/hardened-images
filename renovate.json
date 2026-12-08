@@ -36,6 +36,20 @@
         "docker"
       ],
       "automerge": false
+    },
+    {
+      "description": "KD-028: GHCR publishes no release timestamps, so the tool-image pins (ghcr.io/zizmorcore, gitleaks, google/osv-scanner, regclient/regctl, renovatebot) would wait forever under timestamp-required. They are allowed undated; a human reviews each bump and none automerges.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/**"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional",
+      "automerge": false
     }
   ],
   "customManagers": [
@@ -43,7 +57,7 @@
       "customType": "regex",
       "description": "Tool images pinned as `image:tag@sha256:...` in workflow env blocks (every workflow that carries one, the generated publish-image.yml included, so a bump lands in one branch and gen-workflows --check stays green)",
       "managerFilePatterns": [
-        "/^\\.github/workflows/(ci|build-image|lint-image|rescan-image|publish-image)\\.yml$/"
+        "/^\\.github/workflows/(ci|build-image|lint-image|rescan-image|publish-image|renovate)\\.yml$/"
       ],
       "matchStrings": [
         "[A-Z_]+_IMAGE: (?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"

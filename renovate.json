@@ -38,7 +38,7 @@
       "automerge": false
     },
     {
-      "description": "KD-028: GHCR publishes no release timestamps, so the tool-image pins (ghcr.io/zizmorcore, gitleaks, google/osv-scanner, renovatebot) would wait forever under timestamp-required. They are allowed undated; a human reviews each bump and none automerges.",
+      "description": "KD-028: GHCR publishes no release timestamps, so the tool-image pins (ghcr.io/zizmorcore, gitleaks, google/osv-scanner, regclient/regctl, renovatebot) would wait forever under timestamp-required. They are allowed undated; a human reviews each bump and none automerges.",
       "matchManagers": [
         "custom.regex"
       ],

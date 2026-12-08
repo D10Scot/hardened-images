@@ -1,7 +1,6 @@
 // Self-hosted Renovate global config (STANDARD 10.4, 10.6). Secrets come only from env; none are in this file.
 module.exports = {
   platform: 'github',
-  username: 'd10scot-renovate[bot]',
   autodiscover: false,
   onboarding: false,
   requireConfig: 'required',

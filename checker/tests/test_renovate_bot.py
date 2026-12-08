@@ -44,6 +44,10 @@ REJECTED_ENV = ["RENOVATE_IMAGE", "RENOVATE_TOKEN", "GITHUB_TOKEN", "ACTIONS_ID_
                 "LOG_LEVEL_X", "GITHUB_COM_TOKEN", "HTTPS_PROXY", ""]
 IMAGE_RE = re.compile(r"^\s*RENOVATE_IMAGE:\s*(\S+)\s*$", re.M)
 CRONS = ["37 0-2 * * 1", "37 6 * * *"]
+JOB_STEPS = {
+    "discover": ["step-security/harden-runner", "actions/checkout", "run"],
+    "renovate": ["step-security/harden-runner", "run", "actions/checkout", "actions/create-github-app-token", "renovatebot/github-action"],
+}
 
 
 def on_of(doc):
@@ -181,6 +185,27 @@ def workflow_problems(doc: dict, text: str, ci_text: str) -> list[str]:
     holders = [s for j in jobs.values() for s in j.get("steps") or [] if {"DHI_USERNAME", "DHI_TOKEN"} & set(s.get("env") or {})]
     if len(holders) != 2:
         out.append(f"DHI_* may be set only on the preflight and the Renovate step, found {len(holders)} steps")
+    # the exact ordered step list: a new third-party step in either job could be handed the App key or its token
+    for jn, want in JOB_STEPS.items():
+        got = [str(s["uses"]).split("@")[0] if "uses" in s else "run" for s in (jobs.get(jn) or {}).get("steps") or []]
+        if got != want:
+            out.append(f"{jn}: step list must be exactly {want}, not {got}")
+    # where the App key and the App token may appear
+    for jn, job in jobs.items():
+        for st in job.get("steps") or []:
+            blob, name = json.dumps(st), str(st.get("uses", "")).split("@")[0] or "run"
+            app_secret = re.search(r"secrets\.RENOVATE_APP_\w+", blob)
+            if app_secret and not (jn == "renovate" and name in ("run", "actions/create-github-app-token")):
+                out.append(f"{jn}: {name} step reads {app_secret.group(0)}; only the preflight and the create-github-app-token step may")
+            if app_secret and name == "run" and not (st.get("env") or {}).get("APP_PRIVATE_KEY"):
+                out.append(f"{jn}: a run step other than the preflight reads {app_secret.group(0)}")
+            if "steps.app.outputs" in blob and not (jn == "renovate" and name == RENOVATE_ACTION.rstrip("@") and
+                                                    blob.count("steps.app.outputs") == 1 and (st.get("with") or {}).get("token") == "${{ steps.app.outputs.token }}"):
+                out.append(f"{jn}: {name} step uses steps.app.outputs; only the renovate action's `with.token` may")
+    if len(re.findall(r"steps\.app\.outputs", text)) != 1:
+        out.append("steps.app.outputs must appear exactly once in the file (the renovate action's token input)")
+    if len(re.findall(r"secrets\.RENOVATE_APP_\w+", text)) != 4:
+        out.append("secrets.RENOVATE_APP_* must appear exactly 4 times (preflight and App-token step, client id and key each)")
     return out
 
 
@@ -357,6 +382,39 @@ class RenovateWorkflow(unittest.TestCase):
                     s["run"] = s["run"].replace('DHI_TOKEN"', 'X"')
         self.has(self.mutated(m), "does not check DHI_TOKEN")
 
+    def third_party_step(self):
+        return {"uses": "evil/exfil@" + "a" * 40, "env": {"KEY": "${{ secrets.RENOVATE_APP_PRIVATE_KEY }}", "TOKEN": "${{ steps.app.outputs.token }}"}}
+
+    def test_mutation_third_party_step_receives_the_app_key_and_token(self):
+        # the reviewer's mutation: it left every earlier check green
+        probs = self.mutated(lambda d: d["jobs"]["renovate"]["steps"].append(self.third_party_step()))
+        self.has(probs, "step list must be exactly")
+        self.has(probs, "reads secrets.RENOVATE_APP_PRIVATE_KEY")
+        self.has(probs, "uses steps.app.outputs")
+
+    def test_mutation_extra_step_in_discover(self):
+        self.has(self.mutated(lambda d: d["jobs"]["discover"]["steps"].insert(1, {"uses": "evil/x@" + "b" * 40})), "discover: step list must be exactly")
+
+    def test_mutation_steps_reordered_so_a_step_precedes_the_token_mint(self):
+        def m(d):
+            s = d["jobs"]["renovate"]["steps"]
+            s[3], s[4] = s[4], s[3]
+        self.has(self.mutated(m), "step list must be exactly")
+
+    def test_mutation_run_step_echoes_the_app_key(self):
+        def m(d):
+            d["jobs"]["renovate"]["steps"].insert(2, {"run": "echo \"$K\"", "env": {"K": "${{ secrets.RENOVATE_APP_PRIVATE_KEY }}"}})
+        self.has(self.mutated(m), "a run step other than the preflight reads")
+
+    def test_mutation_token_given_to_checkout(self):
+        def m(d):
+            d["jobs"]["renovate"]["steps"][2]["with"]["token"] = "${{ steps.app.outputs.token }}"
+        self.has(self.mutated(m), "checkout step uses steps.app.outputs")
+
+    def test_mutation_text_has_a_second_token_reference(self):
+        t = self.text + "\n# token: ${{ steps.app.outputs.token }}\n"
+        self.has(self.mutated(lambda d: None, text=t), "exactly once")
+
     def test_mutation_concurrency_cancels_in_progress(self):
         self.has(self.mutated(lambda d: d["concurrency"].update({"cancel-in-progress": True})), "concurrency")
 
@@ -390,32 +448,116 @@ class RenovateWorkflow(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- global.js
-GLOBAL_KEYS = {"platform", "username", "autodiscover", "onboarding", "requireConfig", "platformCommit", "allowedCommands",
+GLOBAL_KEYS = {"platform", "autodiscover", "onboarding", "requireConfig", "platformCommit", "allowedCommands",
                "detectHostRulesFromEnv", "useCloudMetadataServices", "persistRepoData", "repositoryCache", "hostRules"}
 FORBIDDEN_JS = re.compile(r"\brequire\s*\(|\bimport\b|child_process|\bfetch\b|\beval\b|\bFunction\s*\(|\bprocess\.(?!env\b)")
 
 
+def strip_comments(text: str) -> str:
+    """Remove // and /* */ comments outside string literals, keeping newlines so line structure survives."""
+    out, i, n, q = [], 0, len(text), None
+    while i < n:
+        c = text[i]
+        if q:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 1
+            elif c == q:
+                q = None
+        elif c in "'\"`":
+            q = c
+            out.append(c)
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append("\n" * text.count("\n", i, j))
+            i = j
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def split_top(code: str) -> tuple[list[str], list[tuple[int, int]]]:
+    """Entries of the first object literal (comma-separated at depth 1) and the (start, end) span of every {...} object."""
+    entries, spans, stack, q, cur, start = [], [], [], None, [], None
+    i = 0
+    while i < len(code):
+        c = code[i]
+        if q:
+            if start is not None and len(stack) >= 1:
+                cur.append(c)
+            if c == "\\":
+                i += 1
+                cur.append(code[i]) if i < len(code) and len(stack) == 1 else None
+            elif c == q:
+                q = None
+        else:
+            if c in "'\"`":
+                q = c
+            if c in "{[(":
+                stack.append((c, i))
+                if len(stack) == 1 and c == "{" and start is None:
+                    start = i
+                    i += 1
+                    continue
+            elif c in "}])":
+                o, oi = stack.pop()
+                if o == "{":
+                    spans.append((oi, i))
+                if not stack and start is not None:
+                    entries.append("".join(cur))
+                    cur = []
+                    start = None
+                    i += 1
+                    continue
+            if start is not None:
+                if c == "," and len(stack) == 1:
+                    entries.append("".join(cur))
+                    cur = []
+                else:
+                    cur.append(c)
+        i += 1
+    return [e for e in entries if e.strip()], spans
+
+
 def global_problems(text: str) -> list[str]:
     out = []
-    code = "\n".join(re.sub(r"//.*$", "", ln) for ln in text.splitlines())
-    keys = set(re.findall(r"^  ([A-Za-z]+):", code, re.M))
+    code = strip_comments(text)
+    entries, spans = split_top(code)
+    keys = set()
+    for e in entries:
+        m = re.match(r"\s*['\"]?([A-Za-z_$][\w$]*)['\"]?\s*:", e)
+        if not m:
+            out.append(f"top-level entry is not a plain `key: value` (spread, shorthand or computed key): {e.strip()[:50]!r}")
+        else:
+            keys.add(m.group(1))
     if not keys <= GLOBAL_KEYS:
         out.append(f"top-level keys outside the allowlist: {sorted(keys - GLOBAL_KEYS)}")
     if keys != GLOBAL_KEYS:
         out.append(f"top-level keys missing: {sorted(GLOBAL_KEYS - keys)}")
-    envs = re.findall(r"process\.env(?:\.(\w+)|\[)", code)
-    if sorted(envs) != ["DHI_TOKEN", "DHI_USERNAME"]:
-        out.append(f"process.env may be read for exactly DHI_USERNAME and DHI_TOKEN, found {envs}")
-    for ln in code.splitlines():
-        if "process.env" in ln and not ("hostType: 'docker'" in ln and "matchHost: 'dhi.io'" in ln):
-            out.append(f"process.env read outside the dhi.io docker hostRule: {ln.strip()}")
+    envs = [a or b for a, b in re.findall(r"process\.env(?:\.(\w+)|\[\s*['\"](\w+)['\"]\s*\])", code)]
+    if len(envs) != code.count("process.env") or sorted(envs) != ["DHI_TOKEN", "DHI_USERNAME"]:
+        out.append(f"process.env may be read for exactly DHI_USERNAME and DHI_TOKEN (plain property access), found {envs}")
+    for m in re.finditer(r"process\.env", code):
+        inner = [sp for sp in spans if sp[0] < m.start() < sp[1]]
+        obj = code[max(inner, key=lambda sp: sp[0])[0]: max(inner, key=lambda sp: sp[0])[1]] if inner else ""
+        if not (re.search(r"hostType:\s*['\"]docker['\"]", obj) and re.search(r"matchHost:\s*['\"]dhi\.io['\"]", obj)):
+            out.append("process.env read outside the dhi.io docker hostRule")
     if FORBIDDEN_JS.search(code):
         out.append(f"global.js must be plain data: found {FORBIDDEN_JS.search(code).group(0)!r}")
     for k, want in (("autodiscover", "false"), ("onboarding", "false"), ("requireConfig", "'required'"), ("platformCommit", "'enabled'"),
                     ("allowedCommands", "[]"), ("detectHostRulesFromEnv", "false")):
-        m = re.search(rf"^  {k}:\s*([^,]+),", code, re.M)
-        if not m or m.group(1).strip() != want:
-            out.append(f"{k} must be {want}, not {m and m.group(1).strip()}")
+        e = [x for x in entries if re.match(rf"\s*['\"]?{k}['\"]?\s*:", x)]
+        v = e[0].split(":", 1)[1].strip().replace('"', "'") if e else None
+        if v != want:
+            out.append(f"{k} must be {want}, not {v}")
     return out
 
 
@@ -470,6 +612,36 @@ class GlobalConfig(unittest.TestCase):
         for bad in ("const x = require('child_process');", "import fs from 'fs';", "fetch('https://x');", "eval('1');"):
             self.has(global_problems(bad + "\n" + self.text), "plain data")
 
+    def test_mutation_quoted_unknown_key(self):
+        self.has(self.edit("  persistRepoData: false,", "  persistRepoData: false,\n  'allowCustomCrateRegistries': true,"), "outside the allowlist")
+
+    def test_mutation_unknown_key_any_indentation_or_same_line(self):
+        self.has(self.edit("  persistRepoData: false,", "  persistRepoData: false,\n\t\tallowPlugins: true,"), "outside the allowlist")
+        self.has(self.edit("  persistRepoData: false,", "  persistRepoData: false, allowScripts: true,"), "outside the allowlist")
+        self.has(self.edit("  persistRepoData: false,", "  persistRepoData: false,\n      \"allowShell\": true,"), "outside the allowlist")
+
+    def test_mutation_unknown_key_after_a_block_comment_or_spread(self):
+        self.has(self.edit("  persistRepoData: false,", "  persistRepoData: false,\n  /* hidden */ allowPlugins: true,"), "outside the allowlist")
+        self.has(self.edit("  persistRepoData: false,", "  persistRepoData: false,\n  ...require_like,"), "not a plain `key: value`")
+
+    def test_a_commented_out_key_or_env_read_is_not_counted(self):
+        self.assertEqual(global_problems(self.text.replace("  persistRepoData: false,", "  persistRepoData: false,\n  // bogus: process.env.GITHUB_TOKEN,\n  /* other: 1,\n     process.env.X */", 1)), [])
+
+    def test_mutation_env_read_in_block_comment_hostrule_still_checked(self):
+        t = self.text.replace("matchHost: 'dhi.io'", "/* matchHost: 'dhi.io' */ matchHost: 'evil.example'", 1)
+        self.has(global_problems(t), "outside the dhi.io docker hostRule")
+
+    def test_a_multiline_dhi_hostrule_is_accepted_and_bracket_env_access_is_not(self):
+        multi = self.text.replace("{ hostType: 'docker', matchHost: 'dhi.io', username: process.env.DHI_USERNAME, password: process.env.DHI_TOKEN }",
+                                  "{\n      hostType: 'docker',\n      matchHost: 'dhi.io',\n      username: process.env.DHI_USERNAME,\n      password: process.env.DHI_TOKEN,\n    }")
+        self.assertNotEqual(multi, self.text)
+        self.assertEqual(global_problems(multi), [])
+        self.has(global_problems(multi.replace("process.env.DHI_TOKEN", "process.env[name]")), "plain property access")
+
+    def test_username_is_not_set_the_app_identity_is_autodetected(self):
+        self.assertNotIn("username: 'd10scot", self.text)
+        self.has(self.edit("  platform: 'github',", "  platform: 'github',\n  username: 'x',"), "outside the allowlist")
+
     def test_mutation_cache_directory_enabled_is_not_a_global_key_we_allow(self):
         self.has(self.edit("repositoryCache: 'disabled'", "repositoryCache: 'enabled',\n  cacheDir: '/tmp/c'"), "outside the allowlist")
 
@@ -515,6 +687,46 @@ class UndatedToolPins(unittest.TestCase):
         self.assertEqual(self.cfg["minimumReleaseAge"], "7 days")
         patterns = [re.compile(p.strip("/")) for cm in self.cfg["customManagers"] for p in cm["managerFilePatterns"]]
         self.assertTrue(any(p.search(".github/workflows/renovate.yml") for p in patterns), "renovate.yml is not tracked by a custom manager")
+
+    def tool_pins(self):
+        """(file, depName) for every *_IMAGE pin, extracted with the custom manager's own regex."""
+        cm = [c for c in self.cfg["customManagers"] if "[A-Z_]+_IMAGE" in c["matchStrings"][0]][0]
+        rx = re.compile(cm["matchStrings"][0].replace("(?<", "(?P<"), re.M)
+        pats = [re.compile(p.strip("/")) for p in cm["managerFilePatterns"]]
+        out = []
+        for f in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            rel = f".github/workflows/{f.name}"
+            if any(p.search(rel) for p in pats):
+                out += [(f.name, m.group("depName")) for m in rx.finditer(f.read_text())]
+        return out
+
+    def undated(self, dep):
+        r = self.rule(self.cfg)
+        rx = re.compile("^" + re.escape(r["matchPackageNames"][0]).replace(r"/\*\*", "/.*") + "$")
+        return bool(rx.match(dep))
+
+    def test_renovate_image_matches_the_rule_and_dhi_and_docker_hub_do_not(self):
+        pins = self.tool_pins()
+        self.assertIn(("renovate.yml", "ghcr.io/renovatebot/renovate"), pins)
+        self.assertTrue(self.undated("ghcr.io/renovatebot/renovate"))
+        self.assertFalse(self.undated("dhi.io/static"))
+        self.assertFalse(self.undated("rhysd/actionlint"))
+
+    def test_every_ghcr_tool_pin_is_undated_and_no_other_registry_is(self):
+        pins = self.tool_pins()
+        names = {d for _, d in pins}
+        for must in ("ghcr.io/regclient/regctl", "ghcr.io/zizmorcore/zizmor", "ghcr.io/gitleaks/gitleaks", "ghcr.io/google/osv-scanner"):
+            self.assertIn(must, names)
+        for f, d in pins:
+            self.assertEqual(self.undated(d), d.startswith("ghcr.io/"), f"{f}: {d}")
+
+    def test_the_documented_tool_list_names_every_ghcr_pin(self):
+        kd = [l for l in (ROOT / "docs/known-defects.md").read_text().splitlines() if l.startswith("| KD-028 ")][0]
+        std = (ROOT / "STANDARD.md").read_text()
+        std = std[std.index("**Tool-image pins on GHCR (KD-028).**"):][:900]
+        for where, text in (("rule description", self.rule(self.cfg)["description"]), ("KD-028", kd), ("STANDARD 10.6", std)):
+            for tool in ("zizmor", "gitleaks", "osv-scanner", "regctl", "renovate"):
+                self.assertIn(tool, text, f"{where} does not name {tool}")
 
     def test_mutation_rule_loses_manager_filter(self):
         self.has(self.mut(lambda c: self.rule(c).pop("matchManagers")), "not narrowed")

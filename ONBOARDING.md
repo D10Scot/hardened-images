@@ -286,6 +286,8 @@ gh api -X PUT repos/D10Scot/hardened-images/environments/renovate -F can_admins_
 # renovate   (unsampled)
 gh api -X POST repos/D10Scot/hardened-images/environments/renovate/deployment-branch-policies -f name=main -f type=branch --jq '{name,type}'
 # {"name":"main","type":"branch"}   (unsampled)
+gh api repos/D10Scot/hardened-images/environments/renovate --jq '{can_admins_bypass,deployment_branch_policy}'
+# {"can_admins_bypass":false,"deployment_branch_policy":{"custom_branch_policies":true,"protected_branches":false}}   (unsampled)
 ```
 
 3. Store the App secrets in the environment (each command prompts or reads the key; `W` is your workspace directory,
@@ -296,6 +298,7 @@ gh secret set RENOVATE_APP_CLIENT_ID --env renovate --repo D10Scot/hardened-imag
 # prompts for the value; expected: ✓ Set Actions secret RENOVATE_APP_CLIENT_ID for environment renovate on D10Scot/hardened-images   (unsampled)
 W=<your workspace dir>
 gh secret set RENOVATE_APP_PRIVATE_KEY --env renovate --repo D10Scot/hardened-images < "$W/<downloaded-key>.pem"
+# expected: ✓ Set Actions secret RENOVATE_APP_PRIVATE_KEY for environment renovate on D10Scot/hardened-images   (unsampled)
 rm "$W/<downloaded-key>.pem"
 ```
 

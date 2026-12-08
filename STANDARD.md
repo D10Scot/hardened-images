@@ -745,11 +745,11 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
 - **The Renovate process.** `renovatebot/github-action`, pinned by commit SHA, runs the
   digest-pinned `RENOVATE_IMAGE` (the same pin as `ci.yml`; a test asserts byte equality)
   with `configurationFile: renovate/global.js`. The action is given no Docker socket,
-  command file, volumes or network, and the runner's OIDC and cache variables never reach
-  the container.
+  command file or network and no extra volumes (its default `/tmp:/tmp` mount stays), and
+  the runner's OIDC and cache variables never reach the container.
 - **Tool-image pins on GHCR (KD-028).** GHCR gives Renovate no release timestamps, so
   under `timestamp-required` the `*_IMAGE` pins of `ghcr.io` tools (zizmor, gitleaks,
-  osv-scanner, Renovate itself) would be held forever. Decided 2026-12-08: a narrow
+  osv-scanner, regctl, Renovate itself) would be held forever. Decided 2026-12-08: a narrow
   `packageRules` entry in this repo's `renovate.json` (`matchManagers: ["custom.regex"]`,
   `matchDatasources: ["docker"]`, `matchPackageNames: ["ghcr.io/**"]`) sets
   `minimumReleaseAgeBehaviour: "timestamp-optional"` and `automerge: false`. The cooldown

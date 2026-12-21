@@ -32,9 +32,9 @@ threat model (D2) and extend it:
 
 | # | Threat | Control in this standard |
 | --- | --- | --- |
-| T1 | Upstream tag re-pointed | Every base image, source ref, binary and action is pinned by digest or commit. Bumps arrive as Renovate PRs after a 7-day minimum release age. |
+| T1 | Upstream tag re-pointed | Every base image, source ref, binary and action is pinned by digest or commit. Bumps arrive as Renovate PRs after a 7-day minimum release age (except `dhi.io` digests, 10.5, and security updates, 10.6, which do not wait). |
 | T2 | Compromised maintainer or upstream build | Mode S rebuilds from source at a pinned commit with locked dependencies. Mode R verifies upstream signatures against a pinned identity. Mode W accepts only vendor L3 provenance that we verify ourselves. |
-| T3 | Unpatched CVEs | Trivy and Grype gate every build. A weekly rescan opens an issue. Base digests and app patches automerge once green. |
+| T3 | Unpatched CVEs | Trivy and Grype gate every build. A weekly rescan opens an issue. Base digests and app patches automerge once green; security patches to apps are reviewed by a human (10.6). |
 | T4 | Blast radius after compromise | DHI runtime bases with no shell and no package manager, UID 65532, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, and no setuid binaries. |
 | T5 | Compromised GitHub Action | Every action is pinned to a SHA, bumps get a human review, permissions are least-privilege, harden-runner audits egress, and zizmor lints every workflow. |
 | T6 | A forged "our" image | Keyless cosign signatures and GitHub attestations whose signer is the central reusable workflow, bound to the caller repo and `refs/heads/main`. |
@@ -631,10 +631,13 @@ Image repos pin the preset to a central release tag. The preset contains:
   `internalChecksFilter: "strict"`. With these, no branch is created until the age has
   passed. That matters because platform automerge enqueues GitHub auto-merge at PR
   creation, so the age must be satisfied before the PR exists.
-  The one exception is `dhi.io/**`, which has no age wait (10.5).
+  The exceptions are `dhi.io/**`, which has no age wait (10.5), and security updates, which
+  skip both the age wait and the Monday schedule (10.6).
 - `automergeType: "pr"`, `platformAutomerge: true`, `automergeStrategy: "squash"`, and
   `rebaseWhen: "behind-base-branch"`, which is needed with strict required checks.
 - `osvVulnerabilityAlerts: true`.
+- `vulnerabilityAlerts: {"automerge": false}` (owner decision 2026-12-21, 10.6): a security
+  update never automerges, a security patch to an app included.
 - `packageRules`, in this order (later rules override earlier ones):
   1. Everything: `automerge: false`.
   2. `matchDatasources: ["docker"]`, `matchUpdateTypes: ["digest", "pinDigest"]` →
@@ -708,13 +711,14 @@ The preset sets a `packageRules` entry with `matchPackageNames: ["dhi.io/**"]` a
 `minimumReleaseAge: null`. Renovate documents `0 days` as treated the same as `null`
 (configuration-options, `minimumReleaseAge`). `matchPackageNames` is used rather than
 `matchRegistryUrls` because a Docker dependency's package name carries its registry
-host, so the match does not depend on how the manager fills `registryUrls`. Everything
-else keeps the 7-day `timestamp-required` policy.
+host, so the match does not depend on how the manager fills `registryUrls`. Every other
+ordinary update keeps the 7-day `timestamp-required` policy; security updates do not wait
+(10.6).
 
 Rationale: DHI digest bumps are mostly vendor CVE fixes, where a 7-day hold is itself a
 risk, and every new DHI digest must pass the section 6.3 gate (signed L3 provenance and
 a PASSED VSA), then our full scan and smoke gate, before it merges. Automerge is kept.
-Configured but unobserved: no image repo runs Renovate yet (KD-009).
+Configured but unobserved: no run has merged a `dhi.io` bump (KD-009).
 
 ### 10.6 Runner: self-hosted Renovate (decided 2026-12-08)
 
@@ -723,12 +727,38 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
 `scripts/fleet.py discover`), one matrix job per repo, `max-parallel: 3`.
 
 - **App.** The org-owned GitHub App `d10scot-renovate` (only this account, webhook off)
-  is installed on this repo and on each image repo. Permissions: Metadata read; Contents
-  write; Pull requests write; Issues write; Workflows write; Commit statuses write;
-  Checks read. Administration, Dependabot alerts, Merge queues and org Members: none.
-  This set is a trimmed guess: the first real run tests it, and a scope is added only by
-  a reviewed PR that names the 403 it fixes. `platformCommit: enabled` makes the commits
+  is installed on **all** `D10Scot` repositories (`repository_selection: all`, the owner's
+  choice, KD-027). Permissions, as read back on 2026-12-21: Metadata read; Contents write;
+  Pull requests write; Issues write; Workflows write; Commit statuses write; Checks read;
+  Dependabot alerts read (`vulnerability_alerts`). Nothing else, so no Administration,
+  Merge queues or org Members. A scope is added only by a reviewed PR that names the 403
+  it fixes; dry run 50898535976 got 403 on the alerts before that permission was granted
+  or requested by the token step. `platformCommit: enabled` makes the commits
   GitHub-signed API commits, and `gitAuthor` is unset.
+- **Security updates.** The alert read covers dependencies GitHub finds in a repository's
+  own manifests (here the workflow actions and `checker/requirements.txt`), **not**
+  container base images. It also needs Dependabot alerts enabled on the repository: read
+  on 2026-12-21, they are on for `hardened-images` and off for `forward-auth-hardened`.
+  The preset's `osvVulnerabilityAlerts: true` is a second source that needs no App
+  permission. In both, Renovate's `vulnerabilityAlerts` defaults drop the release-age wait
+  (`minimumReleaseAge: null`, so also the 14-day wait for actions) and the Monday
+  `schedule`. They do not set `automerge`, so the `packageRules` still decide it: actions,
+  the central workflow SHA and the GHCR tool pins stay un-automerged. **Security patches
+  to apps need human review** (owner decision 2026-12-21): the preset sets
+  `vulnerabilityAlerts: {"automerge": false}` and nothing else there, so security updates
+  still skip the age wait and can be raised on any day. It holds for both sources, GitHub
+  alerts and OSV. Ordinary app patches and `dhi.io` digests automerge as before. Image
+  repos get this only when they extend a central tag that contains it; at `v0.1.0`, which
+  they extend today, a security patch of an `app` dependency that OSV or a GitHub alert
+  covers would still automerge. Mode S requires `datasource=github-tags`
+  (`scripts/scan_tools.py` `upstream`), which OSV does not map and which a GitHub alert
+  reaches only through the `actions` ecosystem, so `forward-auth-hardened` (Mode S) is not
+  affected in practice meanwhile. Because Renovate applies `vulnerabilityAlerts` over
+  every rule, neither central config may set `automerge` to anything but `false` there (a
+  test asserts it). The key belongs to the preset, not to an image repo's `renovate.json`;
+  what C04 rejects there is in section 13, and its gaps with nested settings are issue #31.
+  Checked in the pinned image's own code (44.264.1: both alert sources through to the
+  resolved update); no security update has been observed.
 - **Key and environment.** The App's client id and private key are secrets of the GitHub
   environment `renovate`, whose deployment branch policy allows only `main`, with no
   required reviewers and `can_admins_bypass: false`. The workflow triggers are
@@ -738,7 +768,8 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   60 minutes. The `renovate` job's own `GITHUB_TOKEN` is `contents: read`.
 - **Risk (KD-027, accepted).** `Workflows: write` is needed to bump action SHAs and the
   central workflow SHA in workflow files. With 0-approval rulesets, the key is
-  effectively "merge to `main`" across every installed repo. Mitigations: the key lives
+  effectively "merge to `main`" across the image repos, and it reaches every other
+  `D10Scot` repository too, because the installation covers them all. Mitigations: the key lives
   only in the `main`-only environment; tokens are per repo and short-lived; PRs that
   touch workflows or actions are never automerged; the weekly fleet job checks the
   central SHA (C03), `renovate.json` (C04), the canonical callers against `templates/` at
@@ -765,8 +796,10 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
 - **Phases.** Phase 1 (first merge) sets `RENOVATE_DRY_RUN: full`: Renovate logs what it
   would do and changes nothing. Phase 2, a separate reviewed PR, deletes that line (and
   the test that pins it). Phase 3 moves harden-runner from `audit` to `block` after its
-  egress is sampled. Verified so far: config validity only. Not exercised: the App, the
-  environment and any run (KD-009).
+  egress is sampled. Observed: dry run 50898535976 succeeded and resolved `dhi.io`
+  digests; it printed no `Would create branch` line because every update was
+  not-scheduled or pending, and the alert read got 403. Not exercised: the alert
+  permission and any write (KD-009).
 
 ---
 
@@ -776,7 +809,7 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
 | --- | --- | --- | --- |
 | Rebuild | `build.yml` `schedule` | weekly, Mon 03:00 UTC | Runs the full pipeline from `main`, then publishes and records the reproducibility comparison (4.6). |
 | Rescan | `rescan.yml` `schedule` | weekly, Mon 05:00 UTC, plus `workflow_dispatch` | Runs section 5 and opens or closes `cve` issues. |
-| Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online, C04, C05 and C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. C05 reads `templates/` at the central SHA that repo pins, from a full-history central checkout, only after the pin is 40 lowercase hex, the same in all three callers and reachable from central `main`; otherwise, or if a caller or `renovate.json` is missing, it is a finding. No symlink in the target is followed: one at or above a file that C03, C04 or C05 reads is a finding. Issue bodies are truncated to stay within GitHub's limit. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
+| Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online, C04, C05 and C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. C05 reads `templates/` at the central SHA that repo pins, from a full-history central checkout, only after the pin is 40 lowercase hex, the same in all three callers and reachable from central `main`; otherwise, or if a caller or `renovate.json` is missing, it is a finding. C03, C04 and C05 follow no symlink in the target: one at or above a file they read is a finding. Other checks can still follow one (C09 reads the ignore files through links); the fleet drops their findings. Issue bodies are truncated to stay within GitHub's limit. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
 | Renovate | `renovate.yml` in this repo, `schedule` | Mon 00:37, 01:37 and 02:37 UTC (the preset's `schedule: ["before 6am on monday"]` gates new branches), daily 06:37 UTC for rebases, plus `workflow_dispatch` | Opens bump PRs in this repo and every onboarded image repo, as the `d10scot-renovate` App (10.6). Phase 1 is dry-run. |
 
 ---
@@ -945,7 +978,7 @@ The central repo is held to the same standard as the image repos, adapted to it.
 
 | ID | Item | Default until decided |
 | --- | --- | --- |
-| OD-1 | `dhi.io` digest release age (10.5) | DECIDED 2026-12-03: no release-age wait for `dhi.io`; all else 7 days. |
+| OD-1 | `dhi.io` digest release age (10.5) | DECIDED 2026-12-03: no release-age wait for `dhi.io`; all other ordinary updates 7 days (security updates do not wait, 10.6). |
 | OD-2 | The Mend-hosted Renovate app needs the DHI token in the Mend portal's org secrets (10.4). | SUPERSEDED 2026-12-08: Renovate is self-hosted in GitHub Actions (10.6) and reads the `DHI_*` repo secrets. No Mend app or portal. |
 | OD-3 | A permanent canary caller repo is needed to sample identities across repos (PLAN C1). The proposed name, `D10Scot/canary-hardened`, does not follow the `<app>-hardened` naming rule. Alternative: use the first real image repo as the sample. | Use the first real image repo. No extra repo. |
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |

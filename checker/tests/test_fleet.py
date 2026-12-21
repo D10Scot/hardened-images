@@ -358,16 +358,16 @@ class PinnedTemplates(unittest.TestCase):
 
     def test_sha_on_an_unmerged_branch_is_refused_even_though_its_templates_match(self):
         found = self.judged(self.target(self.side))
-        self.assertEqual(len(found), 1, found)
         self.assertOne(found, "C05", "not a commit reachable from central main")
+        self.assertEqual(len(found), 1, found)
 
     def test_absent_sha_and_non_commit_object_are_refused(self):
         tree = git(self.central, "rev-parse", f"{self.old}^{{tree}}")
         git(self.central, "tag", "-f", "-a", "-m", "t", "annotated", self.old)
         for sha in ("1" * 40, tree, git(self.central, "rev-parse", "annotated")):
             found = self.judged(self.target(sha, at=self.old))
-            self.assertEqual(len(found), 1, found)
             self.assertOne(found, "C05", "not a commit reachable from central main")
+            self.assertEqual(len(found), 1, found)
 
     def test_callers_pinning_different_shas_are_a_finding(self):
         for caller in ("lint", "rescan"):
@@ -403,7 +403,7 @@ class PinnedTemplates(unittest.TestCase):
         for rel in CALLERS:
             (d / rel).write_text((d / rel).read_text().replace(self.old, sha))
         found = self.judged(d, central=c)
-        self.assertEqual(sum("cannot be read at the pinned central SHA" in f["message"] for f in found), 3, found)
+        self.assertEqual(sum("cannot be read at the pinned central SHA" in f["message"] for f in found), 3, f"expected 3 'cannot be read at the pinned central SHA' findings, got {found}")
 
     def test_an_unusable_central_checkout_crashes_with_exit_2_and_gives_no_verdict(self):
         shallow = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "s"

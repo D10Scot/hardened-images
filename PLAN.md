@@ -285,7 +285,7 @@ not add a PAT silently.
 
 **D4. Self-hosted Renovate** (STANDARD 10.4, 10.6; KD-027, KD-028). Three phases, one reviewed PR each.
 
-- Phase 1 (dry-run): `renovate.yml`, `renovate/global.js`, the config validator in `ci.yml` and the checker tests. `RENOVATE_DRY_RUN: full`. Owner then creates the App and the `renovate` environment (ONBOARDING step 8) and dispatches a run with `log_level: debug`. Expect `DRY-RUN` and `Would create branch` lines, no config-validation errors, no 403s. If a single-repo token cannot fetch the public central preset, add `hardened-images` to the token's `repositories`.
+- Phase 1 (dry-run): `renovate.yml`, `renovate/global.js`, the config validator in `ci.yml` and the checker tests. `RENOVATE_DRY_RUN: full`. Owner then creates the App and the `renovate` environment (ONBOARDING step 8) and dispatches a run with `log_level: debug`. Expect `DRY-RUN` lines, no config-validation errors, no 403s; a `Would create branch` line appears only for an update that is inside the schedule window and past its release-age wait. If a single-repo token cannot fetch the public central preset, add `hardened-images` to the token's `repositories`.
   Done: dry run 50898535976 succeeded (403 on vulnerability alerts, since requested by the token step, unobserved; no `Would create branch` lines, all updates not-scheduled or pending).
 - Phase 2 (real): delete the `RENOVATE_DRY_RUN` line and the test that pins it.
 - Phase 3 (block): switch harden-runner to `block` with an allowlist from the sampled egress.

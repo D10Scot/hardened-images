@@ -32,7 +32,7 @@ threat model (D2) and extend it:
 
 | # | Threat | Control in this standard |
 | --- | --- | --- |
-| T1 | Upstream tag re-pointed | Every base image, source ref, binary and action is pinned by digest or commit. Bumps arrive as Renovate PRs after a 7-day minimum release age. |
+| T1 | Upstream tag re-pointed | Every base image, source ref, binary and action is pinned by digest or commit. Bumps arrive as Renovate PRs after a 7-day minimum release age (except `dhi.io` digests, 10.5, and security updates, 10.6, which do not wait). |
 | T2 | Compromised maintainer or upstream build | Mode S rebuilds from source at a pinned commit with locked dependencies. Mode R verifies upstream signatures against a pinned identity. Mode W accepts only vendor L3 provenance that we verify ourselves. |
 | T3 | Unpatched CVEs | Trivy and Grype gate every build. A weekly rescan opens an issue. Base digests and app patches automerge once green. |
 | T4 | Blast radius after compromise | DHI runtime bases with no shell and no package manager, UID 65532, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, and no setuid binaries. |
@@ -631,7 +631,8 @@ Image repos pin the preset to a central release tag. The preset contains:
   `internalChecksFilter: "strict"`. With these, no branch is created until the age has
   passed. That matters because platform automerge enqueues GitHub auto-merge at PR
   creation, so the age must be satisfied before the PR exists.
-  The one exception is `dhi.io/**`, which has no age wait (10.5).
+  The exceptions are `dhi.io/**`, which has no age wait (10.5), and security updates, which
+  skip both the age wait and the Monday schedule (10.6).
 - `automergeType: "pr"`, `platformAutomerge: true`, `automergeStrategy: "squash"`, and
   `rebaseWhen: "behind-base-branch"`, which is needed with strict required checks.
 - `osvVulnerabilityAlerts: true`.
@@ -708,8 +709,9 @@ The preset sets a `packageRules` entry with `matchPackageNames: ["dhi.io/**"]` a
 `minimumReleaseAge: null`. Renovate documents `0 days` as treated the same as `null`
 (configuration-options, `minimumReleaseAge`). `matchPackageNames` is used rather than
 `matchRegistryUrls` because a Docker dependency's package name carries its registry
-host, so the match does not depend on how the manager fills `registryUrls`. Everything
-else keeps the 7-day `timestamp-required` policy.
+host, so the match does not depend on how the manager fills `registryUrls`. Every other
+ordinary update keeps the 7-day `timestamp-required` policy; security updates do not wait
+(10.6).
 
 Rationale: DHI digest bumps are mostly vendor CVE fixes, where a 7-day hold is itself a
 risk, and every new DHI digest must pass the section 6.3 gate (signed L3 provenance and
@@ -739,11 +741,18 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   permission. In both, Renovate's `vulnerabilityAlerts` defaults drop the release-age wait
   (`minimumReleaseAge: null`, so also the 14-day wait for actions) and the Monday
   `schedule`. They do not set `automerge`, so the `packageRules` still decide it: actions,
-  the central workflow SHA and the GHCR tool pins stay un-automerged, while an app patch
-  in the preset automerges without the 7-day wait. Because Renovate applies
-  `vulnerabilityAlerts` over every rule, neither config may set `automerge` there (a test
-  asserts it; C04 covers each image repo's `renovate.json`). Checked in the pinned image's
-  source and rule engine (44.264.1); no security update has been observed.
+  the central workflow SHA and the GHCR tool pins stay un-automerged, while a security
+  patch of a preset `app` dependency would automerge without the 7-day wait. That needs
+  an `app` datasource that OSV or a GitHub alert covers (for example PyPI, npm, Go). Mode
+  S requires `datasource=github-tags` (`scripts/scan_tools.py` `upstream`), which OSV does
+  not map and which a GitHub alert reaches only through the `actions` ecosystem (an alert
+  for that same repository used as an action in the image repo's workflows). So today's
+  onboarded image, `forward-auth-hardened` (Mode S), is not affected in practice; a future
+  Mode R or W image could be. Because Renovate applies `vulnerabilityAlerts` over every
+  rule, neither central config may set `automerge` there (a test asserts it). What C04
+  rejects in an image repo's `renovate.json` is in section 13; its gaps with nested
+  settings are issue #31. Checked in the pinned image's source and rule engine
+  (44.264.1); no security update has been observed.
 - **Key and environment.** The App's client id and private key are secrets of the GitHub
   environment `renovate`, whose deployment branch policy allows only `main`, with no
   required reviewers and `can_admins_bypass: false`. The workflow triggers are
@@ -963,7 +972,7 @@ The central repo is held to the same standard as the image repos, adapted to it.
 
 | ID | Item | Default until decided |
 | --- | --- | --- |
-| OD-1 | `dhi.io` digest release age (10.5) | DECIDED 2026-12-03: no release-age wait for `dhi.io`; all else 7 days. |
+| OD-1 | `dhi.io` digest release age (10.5) | DECIDED 2026-12-03: no release-age wait for `dhi.io`; all other ordinary updates 7 days (security updates do not wait, 10.6). |
 | OD-2 | The Mend-hosted Renovate app needs the DHI token in the Mend portal's org secrets (10.4). | SUPERSEDED 2026-12-08: Renovate is self-hosted in GitHub Actions (10.6) and reads the `DHI_*` repo secrets. No Mend app or portal. |
 | OD-3 | A permanent canary caller repo is needed to sample identities across repos (PLAN C1). The proposed name, `D10Scot/canary-hardened`, does not follow the `<app>-hardened` naming rule. Alternative: use the first real image repo as the sample. | Use the first real image repo. No extra repo. |
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |

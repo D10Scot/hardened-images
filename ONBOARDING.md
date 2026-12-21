@@ -276,7 +276,7 @@ observed; if one differs, stop and report it.
 
 ```bash
 gh api 'users/d10scot-renovate[bot]' --jq '{login,type}'
-# {"login":"d10scot-renovate[bot]","type":"Bot"}   (unsampled)
+# {"login":"d10scot-renovate[bot]","type":"Bot"}
 gh api orgs/D10Scot/installations --jq '.installations[]|select(.app_slug=="d10scot-renovate")|{repository_selection,permissions}'
 # repository_selection "all"; permissions: checks read, contents write, issues write, metadata read, pull_requests write,
 # statuses write, workflows write, vulnerability_alerts read (read back 2026-12-21)

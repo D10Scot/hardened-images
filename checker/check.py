@@ -240,19 +240,19 @@ class Checker:
         ext = r.get("extends") or []
         if len(ext) != 1 or not PRESET_RE.match(str(ext[0])):
             self.add("C04", "renovate.json", 1, f"extends must be exactly the central preset pinned to a release tag (github>D10Scot/hardened-images//renovate/image#vX.Y.Z), got {ext}")
-        for k in ("minimumReleaseAgeBehaviour", "internalChecksFilter", "ignorePresets", "platformAutomerge", "automergeType"):
-            if k in r:
-                self.add("C04", "renovate.json", 1, f"`{k}` override loosens the shared preset")
 
+        # At EVERY depth: packageRules, vulnerabilityAlerts, force and the manager and update-type blocks all override the preset.
         def walk(o, where):
             if isinstance(o, dict):
-                if o.get("automerge") is True:
-                    self.add("C04", "renovate.json", 1, f"automerge: true outside the preset's rules ({where})")
-                if "minimumReleaseAge" in o and not _age_ok(str(o["minimumReleaseAge"])):
-                    self.add("C04", "renovate.json", 1, f"minimumReleaseAge {o['minimumReleaseAge']!r} is below 7 days ({where})")
-                if o.get("enabled") is False and "packageRules" not in where:
-                    pass
                 for k, v in o.items():
+                    if k in ("minimumReleaseAgeBehaviour", "internalChecksFilter", "ignorePresets", "platformAutomerge", "automergeType"):
+                        self.add("C04", "renovate.json", 1, f"`{k}` override loosens the shared preset ({where})")
+                    elif k == "extends":
+                        self.add("C04", "renovate.json", 1, f"nested `extends` can pull in any preset, such as :automergeAll ({where})")
+                    elif k == "automerge" and v is not False:  # Renovate migrates "any"/"minor"/"patch" to true
+                        self.add("C04", "renovate.json", 1, f"automerge: true outside the preset's rules ({where})")
+                    elif k == "minimumReleaseAge" and not _age_ok(str(v)):
+                        self.add("C04", "renovate.json", 1, f"minimumReleaseAge {v!r} is below 7 days ({where})")
                     walk(v, f"{where}.{k}")
             elif isinstance(o, list):
                 for n, v in enumerate(o):

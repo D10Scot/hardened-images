@@ -39,6 +39,11 @@ def _ignore_pair(r: Path, expires: str) -> None:
 
 
 # name -> (check id, expected message fragment, mutation(repo_path))
+def _renovate(extra):
+    """Write a renovate.json that extends the preset correctly and adds `extra`."""
+    return lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], **extra}))
+
+
 MUTATIONS = {
     "C01_readme_missing": ("C01", "required file missing: README.md", lambda r: (r / "README.md").unlink()),
     "C01_readme_without_slsa_claim": ("C01", "SLSA claim line", lambda r: sub(r / "README.md", "- **SLSA claim:**", "- SLSA:")),
@@ -77,6 +82,17 @@ MUTATIONS = {
     "C03_action_sha_without_version_comment": ("C03", "not pinned to a 40-hex SHA with a `# vX.Y.Z` comment", lambda r: sub(r / ".github/workflows/lint.yml", "  # v0.0.0", "")),
     "C04_renovate_automerge_true": ("C04", "automerge: true outside the preset", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "packageRules": [{"matchManagers": ["github-actions"], "automerge": True}]}))),
     "C04_renovate_release_age_one_day": ("C04", "below 7 days", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "minimumReleaseAge": "1 day"}))),
+    "C04_nested_behaviour_in_package_rule": ("C04", "`minimumReleaseAgeBehaviour` override", _renovate({"packageRules": [{"matchDatasources": ["docker"], "minimumReleaseAgeBehaviour": "timestamp-optional"}]})),
+    "C04_nested_platform_automerge_in_package_rule": ("C04", "`platformAutomerge` override", _renovate({"packageRules": [{"matchDatasources": ["docker"], "platformAutomerge": True}]})),
+    "C04_nested_automerge_type_in_update_block": ("C04", "`automergeType` override", _renovate({"digest": {"automergeType": "branch"}})),
+    "C04_nested_internal_checks_filter_under_force": ("C04", "`internalChecksFilter` override", _renovate({"force": {"internalChecksFilter": "none"}})),
+    "C04_nested_ignore_presets": ("C04", "`ignorePresets` override", _renovate({"packageRules": [{"ignorePresets": [":x"]}]})),
+    "C04_extends_under_vulnerability_alerts": ("C04", "nested `extends`", _renovate({"vulnerabilityAlerts": {"extends": [":automergeAll"]}})),
+    "C04_extends_under_force": ("C04", "nested `extends`", _renovate({"force": {"extends": [":automergeAll"]}})),
+    "C04_extends_in_package_rule": ("C04", "nested `extends`", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "extends": [":automergeAll"]}]})),
+    "C04_automerge_under_force": ("C04", "automerge: true outside", _renovate({"force": {"automerge": True}})),
+    "C04_automerge_as_a_migrated_string": ("C04", "automerge: true outside", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "automerge": "any"}]})),
+    "C04_release_age_under_vulnerability_alerts": ("C04", "below 7 days", _renovate({"vulnerabilityAlerts": {"minimumReleaseAge": "0 days"}})),
     "C04_renovate_preset_untagged": ("C04", "extends must be exactly the central preset pinned to a release tag", lambda r: sub(r / "renovate.json", "#v0.0.0", "")),
     "C05_secrets_inherit": ("C05", "secrets: inherit", lambda r: sub(r / ".github/workflows/build.yml", "    secrets:\n      DHI_USERNAME: ${{ secrets.DHI_USERNAME }}\n      DHI_TOKEN: ${{ secrets.DHI_TOKEN }}\n  main:", "    secrets: inherit\n  main:")),
     "C05_pr_and_main_pin_different_shas": ("C05", "pin different central SHAs", lambda r: sub(r / ".github/workflows/build.yml", "publish-image.yml@" + "0" * 40, "publish-image.yml@" + "1" * 40)),

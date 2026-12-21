@@ -88,6 +88,72 @@ class RenderFromScratch(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, (ROOT / "fixture/docs/VERIFY.md").read_text())
 
+    def test_verify_commands_brace_variables_before_a_colon(self):
+        # zsh reads `$IMAGE:latest` as the `:l` modifier and yields `...<image>atest` (a broken reference).
+        unbraced = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*:")
+        standard = (ROOT / "STANDARD.md").read_text()
+        section = standard[standard.index("### 8.3 "):standard.index("### 8.4 ")]
+        commands = section[section.index("```bash"):section.index("\n```\n")]
+        for name, text in (("checker/hlib.py verify_block", check.hlib.verify_block("app", "O/app-hardened")),
+                           ("STANDARD.md 8.3 commands", commands),
+                           ("fixture/docs/VERIFY.md", (ROOT / "fixture/docs/VERIFY.md").read_text())):
+            with self.subTest(name):
+                self.assertEqual(unbraced.findall(text), [], f"{name}: unbraced `$VAR:` is a zsh modifier; write `${{VAR}}:`")
+                self.assertIn('"${IMAGE}:latest"', text)
+
+    def test_verify_command_comments_are_inert_in_a_pasted_shell(self):
+        # Interactive zsh has INTERACTIVE_COMMENTS off: a pasted `# ...` line runs as a command, so a quote in it
+        # swallows the commands that follow. Comments may therefore hold only characters no shell acts on.
+        inert = re.compile(r"# [A-Za-z0-9 .,:_/-]*")
+        for name, text in self._verify_blocks():
+            with self.subTest(name):
+                comments = [line for line in text.splitlines() if line.lstrip().startswith("#")]
+                self.assertTrue(comments, name)
+                self.assertEqual([c for c in comments if not inert.fullmatch(c)], [],
+                                 f"{name}: comment holds a shell-active character; pasted into zsh it can swallow a command")
+
+    def test_every_pasted_verify_command_runs(self):
+        # Feeds each block on stdin to a shell with stub tools only on PATH, and checks what actually ran.
+        shells = {"bash": ["--norc", "--noprofile"], "zsh": ["-f", "-i"]}
+        for shell, flags in shells.items():
+            exe = shutil.which(shell)
+            for name, text in self._verify_blocks():
+                with self.subTest(shell=shell, block=name):
+                    if exe is None:
+                        self.skipTest(f"{shell} is not installed")
+                    self._run_block(exe, flags, text)
+
+    def _verify_blocks(self):
+        standard = (ROOT / "STANDARD.md").read_text()
+        section = standard[standard.index("### 8.3 "):standard.index("### 8.4 ")]
+        fixture = (ROOT / "fixture/docs/VERIFY.md").read_text()
+        for name, text in (("checker/hlib.py verify_block", check.hlib.verify_block("app", "O/app-hardened")),
+                           ("STANDARD.md 8.3", section.replace("<app>", "app")),
+                           ("fixture/docs/VERIFY.md", fixture)):
+            yield name, text[text.index("```bash\n") + 8:text.index("\n```\n")] + "\n"
+
+    def _run_block(self, exe, flags, block):
+        with tempfile.TemporaryDirectory() as d:
+            stubs, log = Path(d) / "bin", Path(d) / "log"
+            stubs.mkdir()
+            for tool, out in (("docker", "{}"), ("jq", "sha256:feed"), ("cosign", "ok"), ("gh", "ok")):
+                (stubs / tool).write_text(f'#!/bin/sh\nprintf "%s\\n" "{tool} $*" >> "$STUBLOG"\necho "{out}"\n')
+                (stubs / tool).chmod(0o755)
+            env = {"PATH": str(stubs), "HOME": d, "TMPDIR": d, "LANG": "C", "STUBLOG": str(log)}
+            found = subprocess.run([exe, *flags], input="command -v docker jq cosign gh\n", env=env, capture_output=True, text=True, timeout=30)
+            for tool in ("docker", "jq", "cosign", "gh"):
+                self.assertIn(str(stubs / tool), found.stdout, f"the {tool} stub does not resolve first")
+            r = subprocess.run([exe, *flags], input=block, env=env, capture_output=True, text=True, timeout=30)
+            calls = log.read_text().splitlines() if log.exists() else []
+            ran = sorted(c.split()[0] + " " + c.split()[1] for c in calls)
+            want = sorted(["cosign verify", "docker buildx", "docker buildx",
+                           "gh attestation", "gh attestation", "jq -r", "jq -r"])
+            self.assertEqual(ran, want, f"not every command ran:\n{r.stderr}")
+            cosign = next(c for c in calls if c.startswith("cosign "))
+            self.assertIn("@sha256:feed --certificate-oidc-issuer", cosign)
+            self.assertTrue(cosign.endswith("--certificate-github-workflow-ref refs/heads/main"), cosign)
+            self.assertTrue(any(":latest --format" in c for c in calls), calls)
+
     def test_render_verify_default_slug_is_the_image_repo(self):
         r = subprocess.run([str(ROOT / "scripts/render-verify.sh"), "sonarr"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

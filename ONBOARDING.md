@@ -122,7 +122,7 @@ gh api -X POST repos/D10Scot/${A}-hardened/rulesets --input - <<'JSON'
 JSON
 ```
 
-The check names follow STANDARD 16 (`<caller job> / <called job>`) and are PROVISIONAL until step 5 reads them from a real pull request.
+The check names follow STANDARD 16 (`<caller job> / <called job>`) and were read from real pull requests (`forward-auth-hardened`, app id 15368); step 5 confirms them for each new repository.
 
 ## Step 4 Fill the templates (agent)
 
@@ -333,5 +333,13 @@ gh issue list --repo D10Scot/${A}-hardened --search "Dependency Dashboard in:tit
 
 Expected after the next run (unobserved): one issue, and no `Action Required: Fix Renovate Configuration` issue.
 
-When Renovate bumps the central SHA, re-render the callers from the new SHA if the templates changed (C05). That is a
+When Renovate bumps the central SHA, re-render the callers from the new SHA if the templates changed (C05), and
+re-render `docs/VERIFY.md` if the generated identity block changed: C10 compares it byte for byte at the pinned SHA, so
+the bump fails `lint` until then. With the new SHA checked out as in step 4:
+
+```bash
+"$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/scripts/render.py" verify --image "$A" > "$W/${A}-hardened/docs/VERIFY.md"
+```
+
+This replaces the whole file, so keep repository-specific instructions in another file. That is a
 human-reviewed pull request (`needs-review`).

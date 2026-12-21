@@ -43,6 +43,17 @@ REQUIRED_FILES = [
     "docs/known-defects.md", "SECURITY.md", "README.md", "LICENSE",
 ]
 ALLOWED_FINAL_OPS = {"COPY", "ENV", "USER", "WORKDIR", "EXPOSE", "LABEL", "ENTRYPOINT", "CMD", "HEALTHCHECK", "VOLUME", "STOPSIGNAL", "ARG"}
+# C04: what an image repo's renovate.json may set. Everything else is a finding; widening this needs a reviewed PR.
+C04_TOP_KEYS = frozenset({"$schema", "extends", "packageRules"})
+C04_MATCHERS = frozenset({"matchManagers", "matchDatasources", "matchPackageNames", "matchDepNames", "matchDepTypes", "matchUpdateTypes"})
+C04_RULE_KEYS = C04_MATCHERS | {"description", "automerge", "addLabels", "minimumReleaseAge"}
+C04_STRING_LISTS = C04_MATCHERS | {"addLabels"}
+# Renovate's other config file names, from config/app-strings.js in the pinned image (44.264.1); package.json is handled apart.
+OTHER_RENOVATE_CONFIGS = (
+    "renovate.jsonc", "renovate.json5",
+    *(f"{d}/renovate.json{s}" for d in (".github", ".gitlab") for s in ("", "c", "5")),
+    ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5",
+)
 DEFECT_HEADER = "| ID | Defect | Evidence (file:line or run URL) | Impact | Status | Since |"
 
 
@@ -225,6 +236,9 @@ class Checker:
 
     # ---- C04
     def c04(self) -> None:
+        """Fail closed: an allowlist, because Renovate rewrites legacy aliases (automergeMajor, stabilityDays, packages, ...)
+        before it reads them, so a list of forbidden keys can never be complete."""
+        self._c04_other_config_files()
         if self.refuse_link("C04", "renovate.json"):
             return
         t = self.read("renovate.json")
@@ -232,32 +246,59 @@ class Checker:
             if self.fleet_central:  # the fleet does not run C01, so nothing else would report it
                 self.add("C04", "renovate.json", 0, "renovate.json is missing")
             return
+        dups: list[str] = []
+
+        def pairs(items):
+            dups.extend(k for n, (k, _) in enumerate(items) if k in [x for x, _ in items[:n]])
+            return dict(items)
+
         try:
-            r = json.loads(t)
+            r = json.loads(t, object_pairs_hook=pairs)
         except json.JSONDecodeError as e:
             self.add("C04", "renovate.json", 1, f"invalid JSON: {e}")
             return
-        ext = r.get("extends") or []
-        if len(ext) != 1 or not PRESET_RE.match(str(ext[0])):
-            self.add("C04", "renovate.json", 1, f"extends must be exactly the central preset pinned to a release tag (github>D10Scot/hardened-images//renovate/image#vX.Y.Z), got {ext}")
 
-        # At EVERY depth: packageRules, vulnerabilityAlerts, force and the manager and update-type blocks all override the preset.
-        def walk(o, where):
-            if isinstance(o, dict):
-                for k, v in o.items():
-                    if k in ("minimumReleaseAgeBehaviour", "internalChecksFilter", "ignorePresets", "platformAutomerge", "automergeType"):
-                        self.add("C04", "renovate.json", 1, f"`{k}` override loosens the shared preset ({where})")
-                    elif k == "extends":
-                        self.add("C04", "renovate.json", 1, f"nested `extends` can pull in any preset, such as :automergeAll ({where})")
-                    elif k == "automerge" and v is not False:  # Renovate migrates "any"/"minor"/"patch" to true
-                        self.add("C04", "renovate.json", 1, f"automerge: true outside the preset's rules ({where})")
-                    elif k == "minimumReleaseAge" and not _age_ok(str(v)):
-                        self.add("C04", "renovate.json", 1, f"minimumReleaseAge {v!r} is below 7 days ({where})")
-                    walk(v, f"{where}.{k}")
-            elif isinstance(o, list):
-                for n, v in enumerate(o):
-                    walk(v, f"{where}[{n}]")
-        walk({k: v for k, v in r.items() if k != "extends"}, "renovate.json")
+        def bad(msg: str) -> None:
+            self.add("C04", "renovate.json", 1, msg)
+
+        for k in dups:
+            bad(f"duplicate key `{k}`")
+        if not isinstance(r, dict):
+            bad("renovate.json must be a JSON object")
+            return
+        ext = r.get("extends")
+        if not (isinstance(ext, list) and len(ext) == 1 and isinstance(ext[0], str) and PRESET_RE.fullmatch(ext[0])):
+            bad(f"extends must be exactly the central preset pinned to a release tag (github>D10Scot/hardened-images//renovate/image#vX.Y.Z), got {ext}")
+        rules = r.get("packageRules", [])
+        if not (isinstance(rules, list) and all(isinstance(x, dict) for x in rules)):
+            bad("packageRules must be a list of objects")
+            rules = []
+        for where, obj, allowed in [("renovate.json", r, C04_TOP_KEYS), *((f"renovate.json.packageRules[{n}]", x, C04_RULE_KEYS) for n, x in enumerate(rules))]:
+            for k, v in obj.items():
+                if k not in allowed:
+                    bad(f"`{k}` is not an allowed key ({where}); only {', '.join(sorted(allowed))} may be set")
+                if k == "automerge" and v is not False:
+                    bad(f"automerge: true outside the preset's rules ({where})")
+                elif k == "minimumReleaseAge" and not _age_ok(str(v)):
+                    bad(f"minimumReleaseAge {v!r} is below 7 days ({where})")
+                elif k in C04_STRING_LISTS and k in allowed and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+                    bad(f"`{k}` must be a list of strings ({where})")
+                elif k in ("$schema", "description") and k in allowed and not isinstance(v, str):
+                    bad(f"`{k}` must be a string ({where})")
+
+    def _c04_other_config_files(self) -> None:
+        """Renovate reads the first config file it finds, so any second one takes over if renovate.json goes."""
+        for rel in OTHER_RENOVATE_CONFIGS:
+            if os.path.lexists(self.root / rel):
+                self.add("C04", rel, 0, "a second Renovate config location; only renovate.json may configure Renovate")
+        if not os.path.lexists(self.root / "package.json") or self.refuse_link("C04", "package.json"):
+            return
+        try:
+            pkg = json.loads(self.read("package.json") or "")
+        except ValueError:
+            return  # Renovate ignores a package.json it cannot parse
+        if isinstance(pkg, dict) and "renovate" in pkg:
+            self.add("C04", "package.json", 1, "a `renovate` key is a second Renovate config location; only renovate.json may configure Renovate")
 
     # ---- C05
     def c05(self) -> None:
@@ -566,7 +607,8 @@ def drift(findings: list[dict]) -> int:
 
 
 def _age_ok(v: str) -> bool:
-    m = re.fullmatch(r"\s*(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*", v)
+    # ASCII digits and spaces only: Renovate reads an age it cannot parse (a tab, say) as no wait at all.
+    m = re.fullmatch(r" *([0-9]+) *(second|minute|hour|day|week|month|year)s? *", v)
     if not m:
         return False
     days = int(m.group(1)) * {"second": 1 / 86400, "minute": 1 / 1440, "hour": 1 / 24, "day": 1, "week": 7, "month": 30, "year": 365}[m.group(2)]

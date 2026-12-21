@@ -44,6 +44,13 @@ def _renovate(extra):
     return lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], **extra}))
 
 
+def _second_config(rel, text):
+    def mut(r):
+        (r / rel).parent.mkdir(parents=True, exist_ok=True)
+        (r / rel).write_text(text)
+    return mut
+
+
 MUTATIONS = {
     "C01_readme_missing": ("C01", "required file missing: README.md", lambda r: (r / "README.md").unlink()),
     "C01_readme_without_slsa_claim": ("C01", "SLSA claim line", lambda r: sub(r / "README.md", "- **SLSA claim:**", "- SLSA:")),
@@ -82,17 +89,60 @@ MUTATIONS = {
     "C03_action_sha_without_version_comment": ("C03", "not pinned to a 40-hex SHA with a `# vX.Y.Z` comment", lambda r: sub(r / ".github/workflows/lint.yml", "  # v0.0.0", "")),
     "C04_renovate_automerge_true": ("C04", "automerge: true outside the preset", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "packageRules": [{"matchManagers": ["github-actions"], "automerge": True}]}))),
     "C04_renovate_release_age_one_day": ("C04", "below 7 days", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "minimumReleaseAge": "1 day"}))),
-    "C04_nested_behaviour_in_package_rule": ("C04", "`minimumReleaseAgeBehaviour` override", _renovate({"packageRules": [{"matchDatasources": ["docker"], "minimumReleaseAgeBehaviour": "timestamp-optional"}]})),
-    "C04_nested_platform_automerge_in_package_rule": ("C04", "`platformAutomerge` override", _renovate({"packageRules": [{"matchDatasources": ["docker"], "platformAutomerge": True}]})),
-    "C04_nested_automerge_type_in_update_block": ("C04", "`automergeType` override", _renovate({"digest": {"automergeType": "branch"}})),
-    "C04_nested_internal_checks_filter_under_force": ("C04", "`internalChecksFilter` override", _renovate({"force": {"internalChecksFilter": "none"}})),
-    "C04_nested_ignore_presets": ("C04", "`ignorePresets` override", _renovate({"packageRules": [{"ignorePresets": [":x"]}]})),
-    "C04_extends_under_vulnerability_alerts": ("C04", "nested `extends`", _renovate({"vulnerabilityAlerts": {"extends": [":automergeAll"]}})),
-    "C04_extends_under_force": ("C04", "nested `extends`", _renovate({"force": {"extends": [":automergeAll"]}})),
-    "C04_extends_in_package_rule": ("C04", "nested `extends`", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "extends": [":automergeAll"]}]})),
-    "C04_automerge_under_force": ("C04", "automerge: true outside", _renovate({"force": {"automerge": True}})),
-    "C04_automerge_as_a_migrated_string": ("C04", "automerge: true outside", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "automerge": "any"}]})),
-    "C04_release_age_under_vulnerability_alerts": ("C04", "below 7 days", _renovate({"vulnerabilityAlerts": {"minimumReleaseAge": "0 days"}})),
+    "C04_alias_automergeMajor": ("C04", "`automergeMajor` is not an allowed key", _renovate({"automergeMajor": True})),
+    "C04_alias_automergeMajor_in_package_rule": ("C04", "`automergeMajor` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "automergeMajor": True}]})),
+    "C04_alias_automergeMinor": ("C04", "`automergeMinor` is not an allowed key", _renovate({"automergeMinor": True})),
+    "C04_alias_automergeMinor_in_package_rule": ("C04", "`automergeMinor` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "automergeMinor": True}]})),
+    "C04_alias_automergePatch": ("C04", "`automergePatch` is not an allowed key", _renovate({"automergePatch": True})),
+    "C04_alias_automergePatch_in_package_rule": ("C04", "`automergePatch` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "automergePatch": True}]})),
+    "C04_alias_stabilityDays": ("C04", "`stabilityDays` is not an allowed key", _renovate({"stabilityDays": 0})),
+    "C04_alias_stabilityDays_in_package_rule": ("C04", "`stabilityDays` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "stabilityDays": 0}]})),
+    "C04_alias_unpublishSafe": ("C04", "`unpublishSafe` is not an allowed key", _renovate({"unpublishSafe": True})),
+    "C04_alias_unpublishSafe_in_package_rule": ("C04", "`unpublishSafe` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "unpublishSafe": True}]})),
+    "C04_alias_requiredStatusChecks": ("C04", "`requiredStatusChecks` is not an allowed key", _renovate({"requiredStatusChecks": None})),
+    "C04_alias_requiredStatusChecks_in_package_rule": ("C04", "`requiredStatusChecks` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "requiredStatusChecks": None}]})),
+    "C04_alias_gitLabAutomerge": ("C04", "`gitLabAutomerge` is not an allowed key", _renovate({"gitLabAutomerge": True})),
+    "C04_alias_gitLabAutomerge_in_package_rule": ("C04", "`gitLabAutomerge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "gitLabAutomerge": True}]})),
+    "C04_alias_azureAutoComplete": ("C04", "`azureAutoComplete` is not an allowed key", _renovate({"azureAutoComplete": True})),
+    "C04_alias_azureAutoComplete_in_package_rule": ("C04", "`azureAutoComplete` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "azureAutoComplete": True}]})),
+    "C04_key_packages": ("C04", "`packages` is not an allowed key", _renovate({"packages": [{"automerge": True}]})),
+    "C04_key_devDependencies": ("C04", "`devDependencies` is not an allowed key", _renovate({"devDependencies": {"automerge": True}})),
+    "C04_key_pathRules": ("C04", "`pathRules` is not an allowed key", _renovate({"pathRules": [{"paths": ["x"], "automerge": True}]})),
+    "C04_key_packageFiles": ("C04", "`packageFiles` is not an allowed key", _renovate({"packageFiles": [{"packageFile": "x", "automerge": True}]})),
+    "C04_key_vulnerabilityAlerts": ("C04", "`vulnerabilityAlerts` is not an allowed key", _renovate({"vulnerabilityAlerts": {"extends": [":automergeAll"]}})),
+    "C04_key_force": ("C04", "`force` is not an allowed key", _renovate({"force": {"automerge": True}})),
+    "C04_key_major": ("C04", "`major` is not an allowed key", _renovate({"major": {"automerge": True}})),
+    "C04_key_ignoreTests": ("C04", "`ignoreTests` is not an allowed key", _renovate({"ignoreTests": True})),
+    "C04_key_minimumReleaseAgeBehaviour": ("C04", "`minimumReleaseAgeBehaviour` is not an allowed key", _renovate({"minimumReleaseAgeBehaviour": "timestamp-optional"})),
+    "C04_key_platformAutomerge": ("C04", "`platformAutomerge` is not an allowed key", _renovate({"platformAutomerge": True})),
+    "C04_key_automergeType": ("C04", "`automergeType` is not an allowed key", _renovate({"automergeType": "branch"})),
+    "C04_key_internalChecksFilter": ("C04", "`internalChecksFilter` is not an allowed key", _renovate({"internalChecksFilter": "none"})),
+    "C04_key_ignorePresets": ("C04", "`ignorePresets` is not an allowed key", _renovate({"ignorePresets": [":x"]})),
+    "C04_key_schedule": ("C04", "`schedule` is not an allowed key", _renovate({"schedule": ["at any time"]})),
+    "C04_key_enabled": ("C04", "`enabled` is not an allowed key", _renovate({"enabled": False})),
+    "C04_key_Automerge": ("C04", "`Automerge` is not an allowed key", _renovate({"Automerge": True})),
+    "C04_automerge_string_any": ("C04", "automerge: true outside", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "automerge": "any"}]})),
+    "C04_nested_behaviour_in_package_rule": ("C04", "`minimumReleaseAgeBehaviour` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAgeBehaviour": "timestamp-optional"}]})),
+    "C04_extends_in_package_rule": ("C04", "`extends` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "extends": [":automergeAll"]}]})),
+    "C04_enabled_in_package_rule": ("C04", "`enabled` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "enabled": True}]})),
+    "C04_object_as_matcher_value": ("C04", "`matchPackageNames` must be a list of strings", _renovate({"packageRules": [{"matchPackageNames": {"automerge": True}}]})),
+    "C04_package_rules_not_a_list": ("C04", "packageRules must be a list of objects", _renovate({"packageRules": {"automerge": True}})),
+    "C04_release_age_with_a_tab": ("C04", "below 7 days", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30\tdays"}]})),
+    "C04_duplicate_key": ("C04", "duplicate key `packageRules`", lambda r: (r / "renovate.json").write_text('{"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "packageRules": [], "packageRules": []}')),
+    "C04_preset_tag_with_a_newline": ("C04", "extends must be exactly", lambda r: sub(r / "renovate.json", "#v0.0.0", "#v0.0.0\\n")),
+    "C04_second_config_renovate.jsonc": ("C04", "a second Renovate config location", _second_config("renovate.jsonc", "{}")),
+    "C04_second_config_renovate.json5": ("C04", "a second Renovate config location", _second_config("renovate.json5", "{}")),
+    "C04_second_config_.github/renovate.json": ("C04", "a second Renovate config location", _second_config(".github/renovate.json", "{}")),
+    "C04_second_config_.github/renovate.jsonc": ("C04", "a second Renovate config location", _second_config(".github/renovate.jsonc", "{}")),
+    "C04_second_config_.github/renovate.json5": ("C04", "a second Renovate config location", _second_config(".github/renovate.json5", "{}")),
+    "C04_second_config_.gitlab/renovate.json": ("C04", "a second Renovate config location", _second_config(".gitlab/renovate.json", "{}")),
+    "C04_second_config_.gitlab/renovate.jsonc": ("C04", "a second Renovate config location", _second_config(".gitlab/renovate.jsonc", "{}")),
+    "C04_second_config_.gitlab/renovate.json5": ("C04", "a second Renovate config location", _second_config(".gitlab/renovate.json5", "{}")),
+    "C04_second_config_.renovaterc": ("C04", "a second Renovate config location", _second_config(".renovaterc", "{}")),
+    "C04_second_config_.renovaterc.json": ("C04", "a second Renovate config location", _second_config(".renovaterc.json", "{}")),
+    "C04_second_config_.renovaterc.jsonc": ("C04", "a second Renovate config location", _second_config(".renovaterc.jsonc", "{}")),
+    "C04_second_config_.renovaterc.json5": ("C04", "a second Renovate config location", _second_config(".renovaterc.json5", "{}")),
+    "C04_second_config_package_json": ("C04", "a `renovate` key is a second", _second_config("package.json", '{"renovate": {"automerge": true}}')),
     "C04_renovate_preset_untagged": ("C04", "extends must be exactly the central preset pinned to a release tag", lambda r: sub(r / "renovate.json", "#v0.0.0", "")),
     "C05_secrets_inherit": ("C05", "secrets: inherit", lambda r: sub(r / ".github/workflows/build.yml", "    secrets:\n      DHI_USERNAME: ${{ secrets.DHI_USERNAME }}\n      DHI_TOKEN: ${{ secrets.DHI_TOKEN }}\n  main:", "    secrets: inherit\n  main:")),
     "C05_pr_and_main_pin_different_shas": ("C05", "pin different central SHAs", lambda r: sub(r / ".github/workflows/build.yml", "publish-image.yml@" + "0" * 40, "publish-image.yml@" + "1" * 40)),
@@ -131,6 +181,17 @@ MUTATIONS = {
 
 
 class Conformant(unittest.TestCase):
+    def test_every_allowed_key_is_accepted(self):
+        rule = {"description": "tighter", "matchManagers": ["github-actions"], "matchDatasources": ["docker"], "matchPackageNames": ["x/y"],
+                "matchDepNames": ["x/y"], "matchDepTypes": ["app"], "matchUpdateTypes": ["patch"], "addLabels": ["needs-review"],
+                "automerge": False, "minimumReleaseAge": "14 days"}
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d) / "f"
+            shutil.copytree(FIXTURE, tmp)
+            _renovate({"$schema": "https://docs.renovatebot.com/renovate-schema.json", "packageRules": [rule]})(tmp)
+            (tmp / "package.json").write_text('{"name": "x"}')
+            self.assertEqual([f for f in run_checker(tmp) if f["id"] == "C04"], [])
+
     def test_fixture_is_clean(self):
         self.assertEqual(run_checker(FIXTURE), [])
 

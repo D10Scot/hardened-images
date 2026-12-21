@@ -11,7 +11,10 @@ name: renovate
 
 on:
   schedule:
-    - cron: "37 0-2 * * 1"  # Mondays, inside the shared preset's `before 6am on monday` window; three tries cover a skipped scheduled run
+    # Scheduled runs start hours after their cron time, and some are dropped (observed, STANDARD 10.6). The Monday crons are early
+    # in the day so that a late start still falls on Monday, for a window covering all of Monday UTC. The window itself is the
+    # `schedule` in renovate.json and in the preset, not these lines.
+    - cron: "17 0,3,6,9 * * 1"
     - cron: "37 6 * * *"    # daily: rebases and dashboard refresh (updateNotScheduled defaults to true); new branches outside the window only for security updates
   workflow_dispatch:
     inputs:

@@ -44,7 +44,7 @@ REJECTED_ENV = ["RENOVATE_IMAGE", "RENOVATE_TOKEN", "GITHUB_TOKEN", "ACTIONS_ID_
                 "ACTIONS_RUNTIME_TOKEN", "NODE_OPTIONS", "RENOVATE_ALLOWED_COMMANDS", "RENOVATE_CONFIG_FILE", "DHI_TOKEN_X", "XDHI_TOKEN",
                 "LOG_LEVEL_X", "GITHUB_COM_TOKEN", "HTTPS_PROXY", "RENOVATE_DRY_RUN", ""]
 IMAGE_RE = re.compile(r"^\s*RENOVATE_IMAGE:\s*(\S+)\s*$", re.M)
-CRONS = ["37 0-2 * * 1", "37 6 * * *"]
+CRONS = ["17 0,3,6,9 * * 1", "37 6 * * *"]
 JOB_STEPS = {
     "discover": ["step-security/harden-runner", "actions/checkout", "run"],
     "renovate": ["step-security/harden-runner", "run", "actions/checkout", "actions/create-github-app-token", "renovatebot/github-action"],
@@ -238,10 +238,12 @@ class RenovateWorkflow(unittest.TestCase):
         self.assertEqual(m.group(1), IMAGE_RE.search(self.ci_text).group(1))
         self.assertRegex(m.group(1), r"^ghcr\.io/renovatebot/renovate:\d+@sha256:[0-9a-f]{64}$")
 
-    def test_monday_window_is_inside_the_presets_before_6am(self):
-        hours = self.doc[True]["schedule"][0]["cron"].split()[1]
-        lo, hi = hours.split("-")
-        self.assertTrue(0 <= int(lo) <= int(hi) <= 5, "the Monday runs must fall before 06:00 UTC (renovate.json schedule: before 6am on monday)")
+    def test_monday_crons_are_early_enough_to_survive_late_starts(self):
+        _, hours, _, _, day = self.doc[True]["schedule"][0]["cron"].split()
+        hours = [int(h) for h in hours.split(",")]
+        self.assertEqual(day, "1", "the first cron is the Monday one")
+        self.assertTrue(min(hours) == 0 and max(hours) <= 9,
+                        "scheduled runs start hours late: the Monday crons must begin at 00:xx and none be later than 09:xx UTC")
 
     # ---- mutations
     def test_mutation_extra_trigger(self):

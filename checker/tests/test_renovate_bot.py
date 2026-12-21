@@ -788,8 +788,10 @@ def security_review_problems(preset: dict) -> list[str]:
     va = preset.get("vulnerabilityAlerts")
     if not isinstance(va, dict) or va.get("automerge") is not False:
         return ["the preset must set vulnerabilityAlerts.automerge to false, or a security app patch automerges"]
-    if set(va) != {"automerge"}:
-        return ["vulnerabilityAlerts may set only automerge: Renovate's other defaults (no age wait, any day) are kept"]
+    if va.get("addLabels") != ["needs-review"]:
+        return ["vulnerabilityAlerts must add the needs-review label, or a security patch waits for a person unmarked"]
+    if set(va) != {"automerge", "addLabels"}:
+        return ["vulnerabilityAlerts may set only automerge and addLabels: Renovate's other defaults (no age wait, any day) are kept"]
     return []
 
 
@@ -806,8 +808,12 @@ class SecurityAppPatchesAreReviewed(unittest.TestCase):
             self.assertTrue(any("must set vulnerabilityAlerts.automerge to false" in p for p in security_review_problems(cfg)), va)
 
     def test_mutation_another_default_overridden(self):
-        cfg = self.preset | {"vulnerabilityAlerts": {"automerge": False, "minimumReleaseAge": "7 days"}}
+        cfg = self.preset | {"vulnerabilityAlerts": {"automerge": False, "addLabels": ["needs-review"], "minimumReleaseAge": "7 days"}}
         self.assertTrue(any("may set only automerge" in p for p in security_review_problems(cfg)))
+
+    def test_mutation_label_dropped_or_changed(self):
+        for va in ({"automerge": False}, {"automerge": False, "addLabels": []}, {"automerge": False, "addLabels": ["security"]}):
+            self.assertTrue(any("needs-review" in p for p in security_review_problems(self.preset | {"vulnerabilityAlerts": va})), va)
 
 
 # ---------------------------------------------------------------- fleet.py discover --title (renovate.yml reuses discovery)

@@ -1949,14 +1949,23 @@ class VerifyFixtureOnSkip(unittest.TestCase):
         self.assertEqual(self.CI["jobs"]["verify-fixture"]["permissions"], {"contents": "read", "packages": "read", "attestations": "read"})
 
 
-# ---------------------------------------------------------------- actions and GHCR tool pins never automerge
+# ---------------------------------------------------------------- automerge is on only where this list says
+# Deliberately not an emulation of Renovate's matching (that misses depTypes, update types, datasources and patterns):
+# the two central configs may turn automerge on only in these exact top-level packageRules, and nowhere else at any depth.
+# Legacy aliases (automergeMajor, ...) have no `automerge` key to find; `renovate-config-validator --strict` in ci.yml
+# rejects a central config that needs migrating.
 KNOWN_EXTENDS = {
     "renovate.json": ["config:recommended", "helpers:pinGitHubActionDigestsToSemver", "docker:pinDigests"],
     "renovate/image.json": ["config:recommended", "docker:pinDigests", "helpers:pinGitHubActionDigestsToSemver", ":dependencyDashboard"],
 }
-_MATCHERS = {"matchManagers": "manager", "matchDatasources": "datasource", "matchUpdateTypes": "updateType",
-             "matchDepTypes": "depType", "matchPackageNames": "packageName"}
-_UPDATE_TYPES = ["major", "minor", "patch", "pin", "pinDigest", "digest", "replacement", "lockFileMaintenance"]
+ALLOWED_AUTOMERGE_RULES = {
+    "renovate.json": [],
+    "renovate/image.json": [
+        {"description": "Base image digest bumps automerge after green required checks (and after the 7-day age wait, except dhi.io)",
+         "matchDatasources": ["docker"], "matchUpdateTypes": ["digest", "pinDigest"], "automerge": True},
+        {"description": "App patch bumps automerge", "matchDepTypes": ["app"], "matchUpdateTypes": ["patch"], "automerge": True},
+    ],
+}
 
 
 def _dicts(o, path=()):
@@ -1970,98 +1979,91 @@ def _dicts(o, path=()):
             yield from _dicts(v, path)
 
 
-def _turns_automerge_on(o) -> bool:
-    return any(d.get("automerge", False) is not False for _, d in _dicts(o))
+def _on(d: dict) -> bool:
+    return d.get("automerge", False) is not False
 
 
-def _matches(rule: dict, dep: dict, loose: bool) -> bool:
-    """Conservative packageRules matching. `loose` (rules that turn automerge ON) assumes a match unless a manager,
-    datasource, update type or depType rules it out; otherwise every matcher must be understood and match."""
-    for key, want in ((k, v) for k, v in rule.items() if k.startswith(("match", "exclude"))):
-        if key == "matchPackageNames" and not loose:
-            if not any(p == "*" or p == dep["packageName"] or (p.endswith("/**") and dep["packageName"].startswith(p[:-2])) for p in want):
-                return False
-        elif key in _MATCHERS and key != "matchPackageNames" and not any(str(v).startswith(("!", "/")) or "*" in str(v) for v in want):
-            if dep[_MATCHERS[key]] not in want:
-                return False
-        elif not loose:
-            return False
-    return True
+def _exact(rules) -> str:
+    return json.dumps(rules, sort_keys=True)  # as text: in Python 1 == True
 
 
-def effective_automerge(cfg: dict, dep: dict) -> bool:
-    """The last matching packageRule wins; `vulnerabilityAlerts` and `force` are applied over every rule."""
-    on = _turns_automerge_on({k: v for k, v in cfg.items() if k not in ("packageRules", "vulnerabilityAlerts", "force")})
-    for rule in cfg.get("packageRules", []):
-        if _turns_automerge_on(rule):
-            on = on or _matches(rule, dep, loose=True)
-        elif rule.get("automerge") is False and _matches(rule, dep, loose=False):
-            on = False
-    return on or any(_turns_automerge_on(d.get(k, {})) for _, d in _dicts(cfg) for k in ("vulnerabilityAlerts", "force"))
+def _never_automerges_actions(rule: dict) -> bool:
+    core = {k: v for k, v in rule.items() if k not in ("description", "addLabels", "minimumReleaseAge")}
+    return _exact(core) == _exact({"matchManagers": ["github-actions"], "automerge": False})
 
 
-def automerge_problems(name: str, cfg: dict, profiles: list[dict]) -> list[str]:
+def automerge_problems(name: str, cfg: dict) -> list[str]:
     out = []
     if cfg.get("extends") != KNOWN_EXTENDS[name]:
         out.append(f"{name}: top-level extends changed; a preset can turn automerge on where this test cannot see it")
     if any("extends" in d for path, d in _dicts(cfg) if path):
         out.append(f"{name}: nested extends can pull in :automergeAll")
-    if any("packageRules" in d for path, d in _dicts(cfg) if path):
-        # getManagerConfig appends a manager block's rules AFTER the top-level ones, so they win.
-        out.append(f"{name}: nested packageRules are applied after the top-level rules")
-    out += [f"{name}: automerge is effective for {d}" for d in profiles if effective_automerge(cfg, d)]
+    rules = cfg.get("packageRules", [])
+    if _exact([r for r in rules if _on(r)]) != _exact(ALLOWED_AUTOMERGE_RULES[name]):
+        out.append(f"{name}: the packageRules that turn automerge on are not exactly the allowed ones")
+    elsewhere = [".".join(path) or "top level" for path, d in _dicts(cfg) if _on(d) and path != ("packageRules",)]
+    if elsewhere:
+        out.append(f"{name}: automerge turned on outside the allowed rules: {elsewhere}")
+    # The docker digest rule also matches `docker://` actions and workflow container images; a later rule must take that back.
+    last_on = max((n for n, r in enumerate(rules) if _on(r)), default=None)
+    if last_on is not None and not any(_never_automerges_actions(r) for r in rules[last_on + 1:]):
+        out.append(f"{name}: no github-actions never-automerge rule after the last rule that turns automerge on")
     return out
 
 
-class ActionsAndToolPinsNeverAutomerge(unittest.TestCase):
+class CentralAutomergeIsAnExactList(unittest.TestCase):
     cfgs = {n: json.loads((ROOT / n).read_text()) for n in KNOWN_EXTENDS}
-
-    @staticmethod
-    def action_profiles() -> list[dict]:
-        return [{"manager": "github-actions", "datasource": ds, "packageName": pn, "depType": "action", "updateType": u}
-                for ds, pn in (("github-tags", "actions/checkout"), ("github-releases", "actions/checkout"),
-                               ("git-refs", CENTRAL_REPO), ("github-tags", CENTRAL_REPO), ("docker", "ghcr.io/x/y"))
-                for u in _UPDATE_TYPES]
-
-    @staticmethod
-    def ghcr_profiles() -> list[dict]:
-        pins = sorted({m for f in WF.glob("*.yml") for m in re.findall(r"_IMAGE: (ghcr\.io/[^:\s]+):", f.read_text())})
-        assert "ghcr.io/renovatebot/renovate" in pins, pins
-        return [{"manager": m, "datasource": "docker", "packageName": p, "depType": None, "updateType": u}
-                for m in ("custom.regex", "dockerfile") for p in pins for u in _UPDATE_TYPES]
-
-    def profiles(self, name):
-        # ghcr.io tool pins live in this repo only; the preset automerges image repos' base-image digests by design.
-        return self.action_profiles() + (self.ghcr_profiles() if name == "renovate.json" else [])
 
     def assert_flagged(self, edit, needle, names=tuple(KNOWN_EXTENDS)):
         for name in names:
             cfg = copy.deepcopy(self.cfgs[name])
             edit(cfg)
-            probs = automerge_problems(name, cfg, self.profiles(name))
-            self.assertTrue(any(needle in p for p in probs), f"{name}: no problem mentioning {needle!r} in {probs[:3]}")
+            self.assertNotEqual(_exact(cfg), _exact(self.cfgs[name]), "the mutation changed nothing")
+            probs = automerge_problems(name, cfg)
+            self.assertTrue(any(needle in p for p in probs), f"{name}: no problem mentioning {needle!r} in {probs}")
 
-    def test_central_configs_never_automerge_actions_or_ghcr_tool_pins(self):
+    def test_central_configs_are_clean(self):
         for name, cfg in self.cfgs.items():
-            self.assertEqual(automerge_problems(name, cfg, self.profiles(name)), [])
+            self.assertEqual(automerge_problems(name, cfg), [])
 
-    def test_mutation_later_rule_automerges_actions(self):
-        for extra in ({"matchManagers": ["github-actions"]}, {"matchPackageNames": ["some/action"]}, {"matchFileNames": ["x"]}):
-            self.assert_flagged(lambda c: c["packageRules"].append({**extra, "automerge": True}), "automerge is effective")
+    def test_mutation_any_added_rule_that_automerges(self):
+        # depType `workflow` is what Renovate gives the central reusable-workflow SHA; the rest are dependencies and
+        # update types that an emulation of rule matching has to know about one by one.
+        for match in ({"matchDepTypes": ["workflow"]}, {"matchDepTypes": ["docker", "container", "service", "github-runner", "uses-with"]},
+                      {"matchUpdateTypes": ["rollback", "bump", "lockfileUpdate"]}, {"matchDepNames": ["sigstore/cosign"], "matchDatasources": ["github-releases"]},
+                      {"matchPackageNames": ["hadolint/hadolint"]}, {"matchPackageNames": ["!dhi.io/**"]}, {"matchManagers": ["custom.regex"]}, {}):
+            self.assert_flagged(lambda c: c.setdefault("packageRules", []).append({**match, "automerge": True}), "not exactly the allowed")
 
-    def test_mutation_never_automerge_actions_rule_removed_under_a_docker_digest_rule(self):
-        def edit(c):
-            c["packageRules"] = [r for r in c["packageRules"] if r.get("matchManagers") != ["github-actions"]]
-            c["packageRules"].append({"matchDatasources": ["docker"], "matchUpdateTypes": ["digest"], "automerge": True})
-        self.assert_flagged(edit, "automerge is effective")
+    def test_mutation_truthy_values_count_as_on(self):
+        for value in ("any", "patch", 1, 0, None):
+            self.assert_flagged(lambda c: c["packageRules"].append({"matchManagers": ["github-actions"], "automerge": value}), "not exactly the allowed")
 
-    def test_mutation_later_rule_automerges_ghcr(self):
-        self.assert_flagged(lambda c: c["packageRules"].append({"matchPackageNames": ["ghcr.io/**"], "automerge": True}),
-                            "'packageName': 'ghcr.io/", names=("renovate.json",))
+    def test_mutation_allowed_rule_widened_or_repeated_after_the_actions_rule(self):
+        def widen(c):
+            next(r for r in c["packageRules"] if r.get("automerge") is True).pop("matchUpdateTypes")
 
-    def test_mutation_automerge_under_vulnerability_alerts_force_or_an_update_block(self):
-        for edit in ({"vulnerabilityAlerts": {"automerge": True}}, {"force": {"automerge": True}}, {"automerge": True, "packageRules": []}):
-            self.assert_flagged(lambda c: c.update(edit), "automerge is effective")
+        def repeat(c):
+            c["packageRules"].append(copy.deepcopy(next(r for r in c["packageRules"] if r.get("automerge") is True)))
+        self.assert_flagged(widen, "not exactly the allowed", names=("renovate/image.json",))
+        self.assert_flagged(repeat, "not exactly the allowed", names=("renovate/image.json",))
+
+    def test_mutation_actions_rule_removed_narrowed_or_moved_first(self):
+        def rule(c):
+            return next(r for r in c["packageRules"] if r.get("matchManagers") == ["github-actions"] and r.get("automerge") is False)
+
+        def move(c):
+            r = rule(c)
+            c["packageRules"].remove(r)
+            c["packageRules"].insert(0, r)
+        for edit in (lambda c: c["packageRules"].remove(rule(c)), lambda c: rule(c).update(matchDepTypes=["action"]), move):
+            self.assert_flagged(edit, "never-automerge rule after", names=("renovate/image.json",))
+
+    def test_mutation_automerge_anywhere_else(self):
+        for edit in ({"automerge": True}, {"vulnerabilityAlerts": {"automerge": True}}, {"force": {"automerge": True}},
+                     {"github-actions": {"automerge": True}}, {"patch": {"automerge": True}},
+                     {"github-actions": {"packageRules": [{"automerge": True}]}}):
+            self.assert_flagged(lambda c: c.update(edit), "outside the allowed rules")
+        self.assert_flagged(lambda c: c["packageRules"].append({"matchManagers": ["github-actions"], "digest": {"automerge": True}}), "outside the allowed rules")
 
     def test_mutation_nested_extends(self):
         for edit in (lambda c: c.update(vulnerabilityAlerts={"extends": [":automergeAll"]}),
@@ -2069,15 +2071,8 @@ class ActionsAndToolPinsNeverAutomerge(unittest.TestCase):
                      lambda c: c["packageRules"].append({"matchManagers": ["github-actions"], "extends": [":automergeAll"]})):
             self.assert_flagged(edit, "nested extends")
 
-    def test_mutation_nested_package_rules(self):
-        for edit in (lambda c: c.update({"github-actions": {"packageRules": [{"automerge": True}]}}),
-                     lambda c: c.update(patch={"packageRules": [{"automerge": True}]}),
-                     lambda c: c["packageRules"].append({"matchManagers": ["github-actions"], "packageRules": [{"automerge": True}]})):
-            self.assert_flagged(edit, "nested packageRules")
-
     def test_mutation_top_level_preset_added(self):
         self.assert_flagged(lambda c: c["extends"].append(":automergeAll"), "top-level extends changed")
-
 
 if __name__ == "__main__":
     unittest.main()

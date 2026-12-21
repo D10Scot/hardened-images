@@ -33,7 +33,7 @@ import ignorefiles  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "templates"
 DEFAULT_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
-PRESET_RE = re.compile(r"^github>D10Scot/hardened-images//renovate/image#v\d+\.\d+\.\d+$")
+PRESET_RE = re.compile(r"^github>D10Scot/hardened-images//renovate/image#v[0-9]+\.[0-9]+\.[0-9]+$")
 CENTRAL_PIN_RE = re.compile(r"D10Scot/hardened-images/\.github/workflows/[^@\s]*@(\S+)", re.I)
 MAIN_REF = "refs/remotes/origin/main"  # explicit: the checkout's HEAD can be a dispatched branch
 SHA_COMMENT_RE = re.compile(r"^[^#]*uses:\s*(\S+)@([0-9a-f]{40})\s+#\s*v\d+(\.\d+)*\S*")
@@ -56,6 +56,19 @@ OTHER_RENOVATE_CONFIGS = (
     ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5",
 )
 DEFECT_HEADER = "| ID | Defect | Evidence (file:line or run URL) | Impact | Status | Since |"
+
+
+def _q(value: object) -> str:
+    """Text from an untrusted renovate.json, safe for logs and issue bodies: ASCII repr, truncated, and without
+    what starts a workflow command (`::`), a code span, a mention or HTML."""
+    try:
+        s = ascii(value)
+    except (ValueError, RecursionError):
+        return "(unprintable)"
+    s = s if len(s) <= 60 else s[:60] + "..."
+    for ch in ":`@<":
+        s = s.replace(ch, f"\\x{ord(ch):02x}")
+    return s
 
 
 class CentralError(Exception):
@@ -242,20 +255,24 @@ class Checker:
         self._c04_other_config_files()
         if self.refuse_link("C04", "renovate.json"):
             return
-        t = self.read("renovate.json")
-        if t is None:
+        path = self.root / "renovate.json"
+        if not path.is_file():
             if self.fleet_central:  # the fleet does not run C01, so nothing else would report it
                 self.add("C04", "renovate.json", 0, "renovate.json is missing")
             return
         dups: list[str] = []
 
         def pairs(items):
-            dups.extend(k for n, (k, _) in enumerate(items) if k in [x for x, _ in items[:n]])
+            seen: set[str] = set()
+            for k, _ in items:
+                if k in seen:
+                    dups.append(k)
+                seen.add(k)
             return dict(items)
 
         try:
-            r = json.loads(t, object_pairs_hook=pairs)
-        except json.JSONDecodeError as e:
+            r = json.loads(path.read_bytes().decode("utf-8"), object_pairs_hook=pairs)
+        except (ValueError, RecursionError) as e:  # not UTF-8, not JSON, an over-long integer, or nested too deep
             self.add("C04", "renovate.json", 1, f"invalid JSON: {e}")
             return
 
@@ -263,21 +280,23 @@ class Checker:
             self.add("C04", "renovate.json", 1, msg)
 
         for k in dups:
-            bad(f"duplicate key `{k}`")
+            bad(f"duplicate key {_q(k)}")
         if not isinstance(r, dict):
             bad("renovate.json must be a JSON object")
             return
         ext = r.get("extends")
         if not (isinstance(ext, list) and len(ext) == 1 and isinstance(ext[0], str) and PRESET_RE.fullmatch(ext[0])):
-            bad(f"extends must be exactly the central preset pinned to a release tag (github>D10Scot/hardened-images//renovate/image#vX.Y.Z), got {ext}")
+            bad(f"extends must be exactly the central preset pinned to a release tag (github>D10Scot/hardened-images//renovate/image#vX.Y.Z), got {_q(ext)}")
         rules = r.get("packageRules", [])
         if not (isinstance(rules, list) and all(isinstance(x, dict) for x in rules)):
             bad("packageRules must be a list of objects")
             rules = []
         for where, obj, allowed in [("renovate.json", r, C04_TOP_KEYS), *((f"renovate.json.packageRules[{n}]", x, C04_RULE_KEYS) for n, x in enumerate(rules))]:
+            if allowed is C04_RULE_KEYS and not obj.keys() & C04_MATCHERS:
+                bad(f"a packageRule with no match* key applies to every dependency ({where})")
             for k, v in obj.items():
                 if k not in allowed:
-                    bad(f"`{k}` is not an allowed key ({where}); only {', '.join(sorted(allowed))} may be set")
+                    bad(f"{_q(k)} is not an allowed key ({where}); only {', '.join(sorted(allowed))} may be set")
                 if k == "automerge" and v is not False:
                     bad(f"automerge: true outside the preset's rules ({where})")
                 elif k in C04_STRING_LISTS and k in allowed and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
@@ -292,10 +311,16 @@ class Checker:
                 self.add("C04", rel, 0, "a second Renovate config location; only renovate.json may configure Renovate")
         if not os.path.lexists(self.root / "package.json") or self.refuse_link("C04", "package.json"):
             return
+        path = self.root / "package.json"
+        if not path.is_file():
+            return
         try:
-            pkg = json.loads(self.read("package.json") or "")
-        except ValueError:
+            pkg = json.loads(path.read_bytes().decode("utf-8", errors="replace"))  # as Node reads it
+        except json.JSONDecodeError:
             return  # Renovate ignores a package.json it cannot parse
+        except (ValueError, RecursionError):  # Node may still parse what Python will not: fail closed
+            self.add("C04", "package.json", 1, "package.json is too deeply nested or too large to judge for a `renovate` key")
+            return
         if isinstance(pkg, dict) and "renovate" in pkg:
             self.add("C04", "package.json", 1, "a `renovate` key is a second Renovate config location; only renovate.json may configure Renovate")
 

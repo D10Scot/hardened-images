@@ -7,7 +7,9 @@ import copy
 import io
 import importlib.util
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,10 +59,10 @@ class SelectTargets(unittest.TestCase):
         self.assertEqual([m["repo"] for m in s["include"]], ["hardened-images", "audiobookshelf-hardened", "sonarr-hardened"])
         self.assertEqual(s["not_onboarded"], ["radarr-hardened"])
 
-    def test_central_is_judged_on_c12_only_with_its_required_check_and_images_on_c03_c12_online(self):
+    def test_central_is_judged_on_c12_only_with_its_required_check_and_images_on_c03_c04_c05_c12_online(self):
         m = fleet.select_targets(self.repos, {"D10Scot/sonarr-hardened"})["include"]
         self.assertEqual((m[0]["ids"], m[0]["online"], m[0]["required_checks"]), ("C12", "false", "ci / result"))
-        self.assertEqual((m[1]["ids"], m[1]["online"], m[1]["required_checks"]), ("C03,C12", "true", ""))
+        self.assertEqual((m[1]["ids"], m[1]["online"], m[1]["required_checks"]), ("C03,C04,C05,C12", "true", ""))
 
     def test_foreign_owner_archived_and_non_suffix_repos_are_never_targets(self):
         s = fleet.select_targets(self.repos, {"D10Scot/evil-hardened", "Other/evil-hardened", "D10Scot/old-hardened", "D10Scot/homelab"})
@@ -270,6 +272,248 @@ class Cli(unittest.TestCase):
             self.assertEqual(([a["op"] for a in p["actions"]], p["missing"]), (["create"], ["radarr-hardened"]))
 
 
+# ---------------------------------------------------------------- C04 and C05 on image repos (issue #27)
+CALLERS = [f".github/workflows/{n}.yml" for n in ("build", "lint", "rescan")]
+# git that cannot read this machine's or the runner's configuration (no identity, no signing, no hooks)
+GIT_ENV = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+
+def git(d, *args) -> str:
+    return subprocess.run(["git", "-C", str(d), *args], check=True, capture_output=True, text=True, env=GIT_ENV).stdout.strip()
+
+
+class PinnedTemplates(unittest.TestCase):
+    """A synthetic central repo: `old` (on main), `new` (main tip, lint template changed), `side` (never merged)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        c = cls.central = Path(cls.tmp.name) / "central"
+        shutil.copytree(ROOT / "templates", c / "templates")
+        git(c, "init", "-q", "-b", "main")
+        cls.old = cls.commit("old")
+        lint = c / "templates" / ".github/workflows/lint.yml"
+        lint.write_text(lint.read_text() + "# changed on main\n")
+        cls.new = cls.commit("new")
+        git(c, "switch", "-q", "-c", "side", cls.old)
+        lint.write_text(lint.read_text() + "# attacker template\n")
+        cls.side = cls.commit("side")
+        git(c, "switch", "-q", "main")
+        git(c, "update-ref", "refs/remotes/origin/main", cls.new)
+        shutil.rmtree(c / "templates")  # a second guard: nothing may come from the working tree
+
+    @classmethod
+    def commit(cls, msg):
+        git(cls.central, "add", "-A")
+        git(cls.central, "commit", "-q", "-m", msg)
+        return git(cls.central, "rev-parse", "HEAD")
+
+    def target(self, sha=None, at=None, **pins):
+        """An image repo whose callers are rendered from the templates at `at` (default `sha`) and pin `sha`; pins={"lint": x} overrides one."""
+        sha = sha or self.old
+        d = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        shutil.copytree(ROOT / "fixture", d, dirs_exist_ok=True)
+        for rel in CALLERS:
+            body = git(self.central, "cat-file", "blob", f"{at or sha}:templates/{rel}") + "\n"
+            pin = pins.get(Path(rel).stem, sha)
+            (d / rel).write_text(body.replace("{{image}}", "whoami").replace("{{sha}}", pin).replace("{{tag}}", "v0.1.0"))
+        return d
+
+    def judged(self, d, central=None):
+        """What the fleet would report: the real checker CLI, then the real filter with the image ids."""
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "checker/check.py"), "--repo", str(d), "--slug", "D10Scot/whoami-hardened",
+                            "--format", "json", "--fleet-central", str(central or self.central)], capture_output=True, text=True, env=GIT_ENV)
+        self.assertIn(r.returncode, (0, 1), r.stdout + r.stderr)
+        return fleet.split_findings(json.loads(r.stdout), set(fleet.IMAGE_IDS))[0]
+
+    def assertOne(self, found, cid, fragment):
+        self.assertTrue(any(f["id"] == cid and fragment in f["message"] for f in found), f"expected {cid} {fragment!r}, got {found}")
+
+    def test_faithful_callers_at_an_older_sha_are_clean_after_main_changed_a_template(self):
+        self.assertEqual(self.judged(self.target(self.old)), [])
+        self.assertEqual(self.judged(self.target(self.new)), [])
+
+    def test_callers_are_compared_with_the_pinned_templates_not_newer_ones(self):
+        self.assertOne(self.judged(self.target(self.old, at=self.new)), "C05", "differs from the canonical template")
+
+    def test_drifted_caller_is_a_finding(self):
+        d = self.target()
+        p = d / CALLERS[2]
+        p.write_text(p.read_text().replace("issues: write", "issues: write\n      actions: write"))
+        found = self.judged(d)
+        self.assertEqual([(f["id"], f["file"]) for f in found], [("C05", CALLERS[2])], found)
+
+    def test_loosened_renovate_json_is_a_c04_finding(self):
+        d = self.target()
+        (d / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.1.0"], "automerge": True}))
+        self.assertOne(self.judged(d), "C04", "automerge: true")
+
+    def test_missing_renovate_json_or_caller_is_a_finding(self):
+        for rel, cid, frag in (("renovate.json", "C04", "renovate.json is missing"), *((c, "C05", "caller workflow is missing") for c in CALLERS)):
+            d = self.target()
+            (d / rel).unlink()
+            self.assertOne(self.judged(d), cid, frag)
+
+    def test_sha_on_an_unmerged_branch_is_refused_even_though_its_templates_match(self):
+        found = self.judged(self.target(self.side))
+        self.assertOne(found, "C05", "not a commit reachable from central main")
+        self.assertEqual(len(found), 1, found)
+
+    def test_absent_sha_and_non_commit_object_are_refused(self):
+        tree = git(self.central, "rev-parse", f"{self.old}^{{tree}}")
+        git(self.central, "tag", "-f", "-a", "-m", "t", "annotated", self.old)
+        for sha in ("1" * 40, tree, git(self.central, "rev-parse", "annotated")):
+            found = self.judged(self.target(sha, at=self.old))
+            self.assertOne(found, "C05", "not a commit reachable from central main")
+            self.assertEqual(len(found), 1, found)
+
+    def test_callers_pinning_different_shas_are_a_finding(self):
+        for caller in ("lint", "rescan"):
+            self.assertOne(self.judged(self.target(**{caller: self.new})), "C05", "callers pin different central SHAs")
+
+    def test_malformed_pins_are_refused_before_git_sees_them(self):
+        for ref in (self.old.upper(), self.old[:39], self.old + "0", self.old[:12], "main", "v0.1.0", self.old + "^", f'{self.old}"'):
+            found = self.judged(self.target(lint=ref))
+            self.assertOne(found, "C05", "not exactly 40 lowercase hex in lint.yml")
+
+    def test_a_bad_pin_is_never_echoed(self):
+        found = self.judged(self.target(lint="SECRET-TEXT"))
+        self.assertOne(found, "C05", "not exactly 40 lowercase hex in lint.yml")
+        self.assertNotIn("SECRET-TEXT", json.dumps([f for f in found if f["id"] == "C05"]))
+
+    def test_central_head_on_a_side_branch_does_not_make_its_commits_reachable(self):
+        git(self.central, "symbolic-ref", "HEAD", "refs/heads/side")  # as a dispatched branch run; the worktree is not touched
+        self.addCleanup(git, self.central, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.assertOne(self.judged(self.target(self.side)), "C05", "not a commit reachable from central main")
+
+    def link(self, d, rel, to=None):
+        """Replace rel by a relative symlink; to=None moves the original aside, so the link resolves to faithful content."""
+        p = d / rel
+        if to is None:
+            to = d / "moved" / rel
+            to.parent.mkdir(parents=True, exist_ok=True)
+            p.rename(to)
+        else:
+            p.unlink(missing_ok=True)
+        p.symlink_to(os.path.relpath(to, p.parent))
+
+    def test_a_symlinked_caller_is_a_finding_even_when_it_points_at_faithful_text(self):
+        for rel in CALLERS:
+            d = self.target()
+            self.link(d, rel)
+            found = self.judged(d)
+            for cid in ("C03", "C05"):
+                self.assertOne(found, cid, f"{rel} is a symlink")
+
+    def test_a_symlinked_parent_directory_is_a_finding(self):
+        for parent in (".github", ".github/workflows"):
+            d = self.target()
+            self.link(d, parent)
+            found = self.judged(d)
+            for cid in ("C03", "C05"):
+                self.assertOne(found, cid, f"{parent} is a symlink")
+            self.assertEqual(sum(f["id"] == "C05" and "is a symlink" in f["message"] for f in found), 3, found)
+
+    def test_a_workflows_directory_linked_to_nothing_is_still_a_c03_finding(self):
+        d = self.target()
+        shutil.rmtree(d / ".github/workflows")
+        (d / ".github/workflows").symlink_to("nowhere")
+        self.assertOne(self.judged(d), "C03", ".github/workflows is a symlink")
+
+    def test_a_symlinked_renovate_json_is_a_finding(self):
+        d = self.target()
+        self.link(d, "renovate.json")
+        found = self.judged(d)
+        self.assertOne(found, "C04", "renovate.json is a symlink")
+        self.assertEqual(len(found), 1, found)
+
+    def test_a_link_target_is_never_read(self):
+        d = self.target()
+        secret = d / "secret"  # stands in for /proc/self/environ
+        secret.write_text("  uses: D10Scot/hardened-images/.github/workflows/x.yml@SECRET-TEXT\n  uses: evil/SECRET-TEXT@v1\n  uses: D10Scot/hardened-images/.github/workflows/x.yml@" + "c" * 40 + "\n")
+        for rel in (CALLERS[1], ".github/workflows/extra.yml", "renovate.json"):
+            self.link(d, rel, secret)
+        orig, seen = check.api, []
+        check.api = lambda path, token: seen.append(path) or {"status": "identical"}
+        try:
+            c = check.Checker(d, "D10Scot/whoami-hardened", check.dt.date(2026, 12, 4), self.central)
+            c.c03(), c.c03_online("t"), c.c04(), c.c05()
+        finally:
+            check.api = orig
+        self.assertNotIn("SECRET", json.dumps(c.findings), c.findings)
+        links = sorted((f["id"], f["file"]) for f in c.findings if "is a symlink" in f["message"])
+        self.assertEqual(links, [("C03", ".github/workflows/extra.yml"), ("C03", CALLERS[1]), ("C04", "renovate.json"), ("C05", CALLERS[1])], c.findings)
+        self.assertFalse([p for p in seen if "c" * 40 in p], f"c03_online read a pin through a link: {seen}")
+        self.assertEqual(len(seen), 3, seen)  # c03_online saw build.yml (two pins) and rescan.yml, neither link
+
+    def test_oversized_target_text_cannot_make_an_issue_body_github_refuses(self):
+        d = self.target()
+        p = d / CALLERS[2]
+        p.write_text(p.read_text() + "# " + "x" * 70_000 + "\n  uses: a/" + "y" * 70_000 + "@v1\n")
+        found = self.judged(d)
+        self.assertGreater(max(len(f["message"]) for f in found), 65536)  # the checker quotes it whole
+        body = fleet.issue_body("D10Scot/whoami-hardened", list(fleet.IMAGE_IDS), found)
+        self.assertLess(len(body), 2000, len(body))
+        self.assertIn("(truncated)", body)
+
+    def test_very_many_findings_are_cut_off_with_a_count(self):
+        many = [{"id": "C03", "file": "f" * 400, "line": n, "message": "|" * 400} for n in range(500)]
+        body = fleet.issue_body("D10Scot/x", ["C03"], many, [{"message": "unverifiable: kept"}])
+        self.assertLess(len(body), 65536, len(body))
+        self.assertRegex(body, r"\d+ more finding\(s\) omitted")
+        self.assertIn("unverifiable: kept", body)
+
+    def test_caller_without_a_central_pin_is_a_finding(self):
+        d = self.target()
+        (d / CALLERS[1]).write_text("name: lint\non: push\njobs: {}\n")
+        self.assertOne(self.judged(d), "C05", "no central SHA pin")
+        for rel in CALLERS:
+            (d / rel).write_text("name: x\non: push\njobs: {}\n")
+        self.assertEqual(sum("no central SHA pin" in f["message"] for f in self.judged(d)), 3)
+
+    def test_unreadable_image_name_or_tag_is_a_finding_not_a_silent_pass(self):
+        for a, b in (("with: { image: whoami }", "with: {}"), ("  # v0.1.0", "")):
+            d = self.target()
+            p = d / CALLERS[0]
+            p.write_text(p.read_text().replace(a, b))
+            self.assertOne(self.judged(d), "C05", "cannot read the image name")
+
+    def test_template_absent_at_the_pinned_sha_is_a_finding(self):
+        c = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(c, "init", "-q", "-b", "main")
+        git(c, "commit", "-q", "--allow-empty", "-m", "no templates")
+        sha = git(c, "rev-parse", "HEAD")
+        git(c, "update-ref", "refs/remotes/origin/main", sha)
+        d = self.target()
+        for rel in CALLERS:
+            (d / rel).write_text((d / rel).read_text().replace(self.old, sha))
+        found = self.judged(d, central=c)
+        self.assertEqual(sum("cannot be read at the pinned central SHA" in f["message"] for f in found), 3, f"expected 3 'cannot be read at the pinned central SHA' findings, got {found}")
+
+    def test_an_unusable_central_checkout_crashes_with_exit_2_and_gives_no_verdict(self):
+        shallow = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "s"
+        git(self.tmp.name, "clone", "-q", "--depth", "1", self.central.as_uri(), str(shallow))
+        no_main = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(no_main, "init", "-q", "-b", "main")
+        git(no_main, "commit", "-q", "--allow-empty", "-m", "x")
+        for central, why in ((shallow, "shallow"), (no_main, "no refs/remotes/origin/main")):
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "checker/check.py"), "--repo", str(self.target()), "--format", "json",
+                                "--fleet-central", str(central)], capture_output=True, text=True, env=GIT_ENV)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), r.stdout + r.stderr)
+            self.assertIn(why, r.stderr)
+
+    def test_without_the_flag_the_checker_behaves_as_before(self):
+        d = self.target()
+        (d / "renovate.json").unlink()
+        (d / CALLERS[1]).unlink()
+        c = check.Checker(d, "D10Scot/whoami-hardened", check.dt.date(2026, 12, 4))
+        c.c04()
+        c.c05()
+        self.assertEqual([f for f in c.findings if "missing" in f["message"]], [])
+
+
 # ---------------------------------------------------------------- workflow shape
 APP_ACTION = "actions/create-github-app-token@"
 APP_PERMS = {"permission-administration": "read", "permission-contents": "read", "permission-metadata": "read"}
@@ -321,6 +565,12 @@ def fleet_problems(doc: dict, text: str) -> list[str]:
         out.append("discover: the secrets preflight is missing (the run must fail loudly, before any matrix job, when the App secrets are absent)")
     elif "exit 1" not in steps[pre[0]]["run"] or "::error::" not in steps[pre[0]]["run"] or "FLEET_APP_CLIENT_ID" not in steps[pre[0]]["run"]:
         out.append("discover: the preflight must fail with a named ::error::")
+    check_steps = jobs["check"].get("steps") or []
+    central = [s.get("with") or {} for s in check_steps if str(s.get("uses", "")).startswith("actions/checkout@") and (s.get("with") or {}).get("path") == "central"]
+    if len(central) != 1 or central[0].get("fetch-depth") != 0:
+        out.append("check: the central checkout needs fetch-depth: 0 (C05 reads templates at older pinned SHAs)")
+    if not any("--fleet-central central" in s.get("run", "") for s in check_steps):
+        out.append("check: the checker must run with --fleet-central central, or C05 judges against main's templates")
     if "${{" in "\n".join(s.get("run", "") for j in jobs.values() for s in j.get("steps") or []):
         out.append("a run: block interpolates ${{ }} directly; pass it through env")
     return out
@@ -400,6 +650,20 @@ class FleetWorkflow(unittest.TestCase):
         def m(d):
             d["jobs"]["report"]["steps"].append(copy.deepcopy(d["jobs"]["check"]["steps"][2]))
         self.assertTrue(any("report: only the check job" in p for p in self.mutated(m)))
+
+    def test_mutation_central_checkout_shallow(self):
+        def m(d):
+            for s in d["jobs"]["check"]["steps"]:
+                if (s.get("with") or {}).get("path") == "central":
+                    s["with"].pop("fetch-depth")
+        self.assertTrue(any("fetch-depth: 0" in p for p in self.mutated(m)))
+
+    def test_mutation_fleet_central_flag_dropped(self):
+        def m(d):
+            for s in d["jobs"]["check"]["steps"]:
+                if "run" in s:
+                    s["run"] = s["run"].replace(" --fleet-central central", "")
+        self.assertTrue(any("--fleet-central central, or C05" in p for p in self.mutated(m)))
 
     def test_mutation_expression_in_run_is_flagged(self):
         def m(d):

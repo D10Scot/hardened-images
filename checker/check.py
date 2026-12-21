@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Conformance checker for D10Scot/<app>-hardened repositories (STANDARD 13).
 
-  python -I checker/check.py --repo PATH [--online] [--slug OWNER/NAME] [--format text|json]
+  python -I checker/check.py --repo PATH [--online] [--slug OWNER/NAME] [--format text|json] [--fleet-central DIR]
+
+--fleet-central (fleet.yml): DIR is a full-history checkout of the central repo. C05 compares the callers with templates/
+at the central SHA the repo pins (not this checkout's), and a missing renovate.json or caller is a finding. No symlink in the
+target is followed: one at or above a file that C03, C04 or C05 reads is a finding.
 
 Exit 0: conformant. Exit 1: findings. Each finding is `<ID> <file>:<line> <message>`.
 """
@@ -29,6 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "templates"
 DEFAULT_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 PRESET_RE = re.compile(r"^github>D10Scot/hardened-images//renovate/image#v\d+\.\d+\.\d+$")
+CENTRAL_PIN_RE = re.compile(r"D10Scot/hardened-images/\.github/workflows/[^@\s]*@(\S+)", re.I)
+MAIN_REF = "refs/remotes/origin/main"  # explicit: the checkout's HEAD can be a dispatched branch
 SHA_COMMENT_RE = re.compile(r"^[^#]*uses:\s*(\S+)@([0-9a-f]{40})\s+#\s*v\d+(\.\d+)*\S*")
 INTEGRATION_ACTIONS = 15368
 REQUIRED_FILES = [
@@ -40,9 +46,37 @@ ALLOWED_FINAL_OPS = {"COPY", "ENV", "USER", "WORKDIR", "EXPOSE", "LABEL", "ENTRY
 DEFECT_HEADER = "| ID | Defect | Evidence (file:line or run URL) | Impact | Status | Since |"
 
 
+class CentralError(Exception):
+    """The central checkout cannot answer (our fault, not the target's): the run must crash, not report a verdict."""
+
+
+class Central:
+    """Read-only git plumbing on the central checkout. Reads blobs; never checks out, fetches or runs anything from them."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        if self._git("rev-parse", "--verify", "--quiet", f"{MAIN_REF}^{{commit}}").returncode != 0:
+            raise CentralError(f"{root} has no {MAIN_REF}; fleet mode needs a full-history central checkout (fetch-depth: 0)")
+        if self._git("rev-parse", "--is-shallow-repository").stdout.strip() != b"false":
+            raise CentralError(f"{root} is a shallow clone; fleet mode needs a full-history central checkout (fetch-depth: 0)")
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "--no-replace-objects", "-C", str(self.root), *args], capture_output=True)
+
+    def on_main(self, sha: str) -> bool:
+        """True only for a commit that central main contains. A clone holds unmerged branch commits too."""
+        return (self._git("cat-file", "-t", sha).stdout.strip() == b"commit"
+                and self._git("merge-base", "--is-ancestor", sha, MAIN_REF).returncode == 0)
+
+    def blob(self, sha: str, path: str) -> str | None:
+        r = self._git("cat-file", "blob", f"{sha}:{path}")
+        return r.stdout.decode() if r.returncode == 0 else None
+
+
 class Checker:
-    def __init__(self, root: Path, slug: str | None, today: dt.date):
+    def __init__(self, root: Path, slug: str | None, today: dt.date, fleet_central: Path | None = None):
         self.root, self.today = root, today
+        self.fleet_central = fleet_central
         self.findings: list[dict] = []
         self.slug = slug
         self._h: dict | None = None
@@ -57,7 +91,32 @@ class Checker:
     def unverifiable(self, cid: str, msg: str) -> None:
         self.add(cid, "-", 0, f"unverifiable: {msg}", kind="unverifiable")
 
+    def linked(self, rel: str) -> str | None:
+        """The first component of rel, below the repo root, that is a symlink."""
+        p = self.root
+        for part in Path(rel).parts:
+            p = p / part
+            if p.is_symlink():
+                return p.relative_to(self.root).as_posix()
+        return None
+
+    def refuse_link(self, cid: str, rel: str) -> bool:
+        """Fleet mode: the target is untrusted and a link can point anywhere on the runner. A finding, and nothing is read."""
+        link = self.linked(rel) if self.fleet_central else None
+        if link:
+            self.add(cid, rel, 0, f"{link} is a symlink; not followed")
+        return bool(link)
+
+    def workflows(self) -> list[Path]:
+        """The workflow files C03 may read; refused links are reported under C03."""
+        d = ".github/workflows"
+        if self.refuse_link("C03", d) or not (self.root / d).is_dir():
+            return []
+        return [p for p in sorted((self.root / d).glob("*.y*ml")) if not self.refuse_link("C03", f"{d}/{p.name}")]
+
     def read(self, rel: str) -> str | None:
+        if self.fleet_central and self.linked(rel):
+            return None
         p = self.root / rel
         return p.read_text() if p.is_file() else None
 
@@ -134,8 +193,7 @@ class Checker:
 
     # ---- C03 (offline)
     def c03(self) -> None:
-        wf = self.root / ".github" / "workflows"
-        for p in sorted(wf.glob("*.y*ml")) if wf.is_dir() else []:
+        for p in self.workflows():
             for i, line in enumerate(p.read_text().splitlines(), 1):
                 m = re.match(r"^\s*(?:-\s*)?uses:\s*(\S+)", line)
                 if not m:
@@ -151,8 +209,10 @@ class Checker:
                     self.add("C03", f".github/workflows/{p.name}", i, f"uses not pinned to a 40-hex SHA with a `# vX.Y.Z` comment: {ref}")
 
     def c03_online(self, token: str) -> None:
-        wf = self.root / ".github" / "workflows"
-        for p in sorted(wf.glob("*.y*ml")) if wf.is_dir() else []:
+        reported = len(self.findings)
+        files = self.workflows()
+        del self.findings[reported:]  # c03 has already reported any refused link
+        for p in files:
             for i, line in enumerate(p.read_text().splitlines(), 1):
                 m = re.search(r"uses:\s*D10Scot/hardened-images/\.github/workflows/\S+@([0-9a-f]{40})", line)
                 if not m or set(m.group(1)) == {"0"}:
@@ -165,8 +225,12 @@ class Checker:
 
     # ---- C04
     def c04(self) -> None:
+        if self.refuse_link("C04", "renovate.json"):
+            return
         t = self.read("renovate.json")
         if t is None:
+            if self.fleet_central:  # the fleet does not run C01, so nothing else would report it
+                self.add("C04", "renovate.json", 0, "renovate.json is missing")
             return
         try:
             r = json.loads(t)
@@ -211,6 +275,9 @@ class Checker:
                 shas = re.findall(r"@([0-9a-f]{40})\s+#", actual)
                 if len(set(shas)) > 1:
                     self.add("C05", rel, 0, "the `pr` and `main` jobs pin different central SHAs")
+        if self.fleet_central:
+            self._c05_pinned(image, tag)
+            return
         if not (image and sha and tag) or not TEMPLATES.is_dir():
             return
         for name in ("build", "lint", "rescan"):
@@ -218,12 +285,55 @@ class Checker:
             actual = self.read(rel)
             if actual is None:
                 continue
-            want = (TEMPLATES / rel).read_text()
-            for k, v in (("image", image), ("sha", sha), ("tag", tag)):
-                want = want.replace("{{" + k + "}}", v)
-            if actual.strip() != want.strip():
-                d = [l for l in difflib.unified_diff(want.strip().splitlines(), actual.strip().splitlines(), "template", rel, n=0, lineterm="") if not l.startswith(("---", "+++", "@@"))]
-                self.add("C05", rel, 0, f"caller differs from the canonical template: {d[0] if d else ''} ({len(d)} differing lines)")
+            self._c05_compare(rel, actual, (TEMPLATES / rel).read_text(), image, sha, tag)
+
+    def _c05_compare(self, rel: str, actual: str, want: str, image: str, sha: str, tag: str) -> None:
+        for k, v in (("image", image), ("sha", sha), ("tag", tag)):
+            want = want.replace("{{" + k + "}}", v)
+        if actual.strip() != want.strip():
+            d = [l for l in difflib.unified_diff(want.strip().splitlines(), actual.strip().splitlines(), "template", rel, n=0, lineterm="") if not l.startswith(("---", "+++", "@@"))]
+            self.add("C05", rel, 0, f"caller differs from the canonical template: {d[0] if d else ''} ({len(d)} differing lines)")
+
+    def _c05_pinned(self, image: str | None, tag: str | None) -> None:
+        """Fleet mode: templates/ at the central SHA the target pins. The target is untrusted, so every doubt is a finding."""
+        central = Central(self.fleet_central)
+        callers, pins = {}, {}
+        for name in ("build", "lint", "rescan"):
+            rel = f".github/workflows/{name}.yml"
+            if self.refuse_link("C05", rel):
+                continue
+            actual = self.read(rel)
+            if actual is None:
+                self.add("C05", rel, 0, f"caller workflow is missing: {rel}")
+                continue
+            callers[rel] = actual
+            pins[rel] = CENTRAL_PIN_RE.findall(actual)
+            if not pins[rel]:
+                self.add("C05", rel, 0, "caller has no central SHA pin, so it cannot be compared with a template")
+        refs = {r for found in pins.values() for r in found}
+        bad = [rel.rsplit("/", 1)[1] for rel, found in pins.items() if any(not re.fullmatch(r"[0-9a-f]{40}", r) for r in found)]
+        if bad:  # name the files only: the ref is raw target text and this message reaches a public issue
+            self.add("C05", ".github/workflows", 0, f"central pin is not exactly 40 lowercase hex in {', '.join(bad)}; callers not compared")
+            return
+        if len(refs) > 1:
+            where = "; ".join(f"{rel.rsplit('/', 1)[1]} {','.join(sorted({r[:12] for r in found}))}" for rel, found in pins.items() if found)
+            self.add("C05", ".github/workflows", 0, f"callers pin different central SHAs ({where}); callers not compared")
+            return
+        if not refs:
+            return  # every caller already has its own finding above
+        sha = refs.pop()
+        if not central.on_main(sha):
+            self.add("C05", ".github/workflows", 0, f"pinned central SHA {sha[:12]} is not a commit reachable from central main; templates not read from it, callers not compared")
+            return
+        if not (image and tag):
+            self.add("C05", ".github/workflows/build.yml", 0, "cannot read the image name and `# vX.Y.Z` tag from build.yml; callers not compared")
+            return
+        for rel, actual in callers.items():
+            want = central.blob(sha, f"templates/{rel}")
+            if want is None:
+                self.add("C05", rel, 0, f"templates/{rel} cannot be read at the pinned central SHA {sha[:12]}")
+                continue
+            self._c05_compare(rel, actual, want, image, sha, tag)
 
     # ---- C06
     def c06(self) -> None:
@@ -487,11 +597,16 @@ def main() -> int:
     ap.add_argument("--required-checks", help="comma list overriding the C12 required checks (the central repo uses 'ci / result')")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     ap.add_argument("--today")
+    ap.add_argument("--fleet-central", help="full-history central checkout; judge C04/C05 as the fleet does (see the module docstring)")
     a = ap.parse_args()
     root = Path(a.repo).resolve()
     today = dt.date.fromisoformat(a.today) if a.today else dt.datetime.now(dt.timezone.utc).date()
-    c = Checker(root, a.slug or git_slug(root), today)
-    c.run_offline()
+    c = Checker(root, a.slug or git_slug(root), today, Path(a.fleet_central).resolve() if a.fleet_central else None)
+    try:
+        c.run_offline()
+    except CentralError as e:
+        print(f"::error::checker: {e}", file=sys.stderr)
+        return 2
     if a.online or a.rulesets:
         tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if not tok:

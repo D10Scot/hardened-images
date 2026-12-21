@@ -24,8 +24,10 @@ SUFFIX = "-hardened"
 MARKER = "hardening.yaml"
 LABEL = "fleet"
 CENTRAL_REQUIRED_CHECKS = "ci / result"
+CELL_LIMIT = 300                 # characters of one finding field; a target controls what some messages quote
+BODY_LIMIT = 60_000              # GitHub refuses an issue body over 65536 characters
 CENTRAL_IDS = ("C12",)          # the central repo is not an image repo: C01..C11 do not apply
-IMAGE_IDS = ("C03", "C12")      # C03 online (central SHA reachability) and C12 (settings and ruleset)
+IMAGE_IDS = ("C03", "C04", "C05", "C12")  # pins (online), renovate.json, callers against the pinned templates, settings and ruleset
 
 
 class FleetError(Exception):
@@ -63,14 +65,25 @@ def issue_title(repo: str) -> str:
 
 
 def _cell(s) -> str:
-    return str(s).replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    s = str(s)
+    if len(s) > CELL_LIMIT:
+        s = s[:CELL_LIMIT] + "... (truncated)"
+    return s.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
 def issue_body(slug: str, ids: list[str], findings: list[dict], unverifiable: list[dict] | None = None) -> str:
-    rows = "\n".join(f"| {_cell(f['id'])} | `{_cell(f.get('file'))}:{_cell(f.get('line'))}` | {_cell(f['message'])} |" for f in findings)
-    return (f"Conformance drift in `{slug}` (checks {', '.join(ids)}), found by the scheduled fleet job. "
-            f"Fix the repository; this issue closes itself on the first clean run.\n\n| id | where | finding |\n| --- | --- | --- |\n{rows}\n"
-            + (("\nNot verifiable with the read-only App token (informational, not drift):\n\n" + "\n".join(f"- {_cell(f['message'])}" for f in unverifiable) + "\n") if unverifiable else ""))
+    head = (f"Conformance drift in `{slug}` (checks {', '.join(ids)}), found by the scheduled fleet job. "
+            f"Fix the repository; this issue closes itself on the first clean run.\n\n| id | where | finding |\n| --- | --- | --- |\n")
+    tail = ("\nNot verifiable with the read-only App token (informational, not drift):\n\n" + "\n".join(f"- {_cell(f['message'])}" for f in unverifiable) + "\n") if unverifiable else ""
+    rows, used = [], len(head) + len(tail)
+    for n, f in enumerate(findings):
+        row = f"| {_cell(f['id'])} | `{_cell(f.get('file'))}:{_cell(f.get('line'))}` | {_cell(f['message'])} |\n"
+        used += len(row)
+        if used > BODY_LIMIT:
+            rows.append(f"\n{len(findings) - n} more finding(s) omitted; run the checker on the repository to see them.\n")
+            break
+        rows.append(row)
+    return head + "".join(rows) + tail
 
 
 def _is_fleet_issue(i: dict) -> bool:

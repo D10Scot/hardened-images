@@ -17,7 +17,8 @@
   "rebaseWhen": "behind-base-branch",
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
-    "automerge": false
+    "automerge": false,
+    "addLabels": ["needs-review"]
   },
   "prHourlyLimit": 0,
   "customManagers": [

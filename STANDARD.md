@@ -636,7 +636,8 @@ Image repos pin the preset to a central release tag. The preset contains:
 - `automergeType: "pr"`, `platformAutomerge: true`, `automergeStrategy: "squash"`, and
   `rebaseWhen: "behind-base-branch"`, which is needed with strict required checks.
 - `osvVulnerabilityAlerts: true`.
-- `vulnerabilityAlerts: {"automerge": false}` (owner decision 2026-12-21, 10.6): a security
+- `vulnerabilityAlerts: {"automerge": false, "addLabels": ["needs-review"]}` (owner decision
+  2026-12-21, 10.6): a security
   update never automerges, a security patch to an app included.
 - `packageRules`, in this order (later rules override earlier ones):
   1. Everything: `automerge: false`.
@@ -745,20 +746,22 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   `schedule`. They do not set `automerge`, so the `packageRules` still decide it: actions,
   the central workflow SHA and the GHCR tool pins stay un-automerged. **Security patches
   to apps need human review** (owner decision 2026-12-21): the preset sets
-  `vulnerabilityAlerts: {"automerge": false}` and nothing else there, so security updates
-  still skip the age wait and can be raised on any day. It holds for both sources, GitHub
-  alerts and OSV. Ordinary app patches and `dhi.io` digests automerge as before. Image
-  repos get this only when they extend a central tag that contains it; at `v0.1.0`, which
-  they extend today, a security patch of an `app` dependency that OSV or a GitHub alert
-  covers would still automerge. Mode S requires `datasource=github-tags`
+  `vulnerabilityAlerts: {"automerge": false, "addLabels": ["needs-review"]}` and nothing
+  else there, so security updates still skip the age wait and can be raised on any day,
+  and each is labelled `needs-review`. Renovate applies that label list over the rules', so
+  an image repo's own `addLabels` do not reach a security update. It holds for both
+  sources, GitHub alerts and OSV. Ordinary app patches and `dhi.io` digests automerge as
+  before. Image repos get this only when they extend a central tag that contains it; at
+  `v0.1.0`, which they extend today, a security patch of an `app` dependency that OSV or a
+  GitHub alert covers would still automerge. Mode S requires `datasource=github-tags`
   (`scripts/scan_tools.py` `upstream`), which OSV does not map and which a GitHub alert
   reaches only through the `actions` ecosystem, so `forward-auth-hardened` (Mode S) is not
-  affected in practice meanwhile. Because Renovate applies `vulnerabilityAlerts` over
-  every rule, neither central config may set `automerge` to anything but `false` there (a
-  test asserts it). The key belongs to the preset, not to an image repo's `renovate.json`;
-  what C04 rejects there is in section 13, and its gaps with nested settings are issue #31.
-  Checked in the pinned image's own code (44.264.1: both alert sources through to the
-  resolved update); no security update has been observed.
+  affected in practice meanwhile. In the two central configs `automerge` may be on only in
+  the exact rules a test lists (the preset's base-image digest and app patch rules), at any
+  depth. The `vulnerabilityAlerts` key belongs to the preset, not to an image repo's
+  `renovate.json`; what C04 rejects there is in section 13. Checked in the pinned image's
+  own code (44.264.1: both alert sources through to the resolved update); no security
+  update has been observed.
 - **Key and environment.** The App's client id and private key are secrets of the GitHub
   environment `renovate`, whose deployment branch policy allows only `main`, with no
   required reviewers and `can_admins_bypass: false`. The workflow triggers are
@@ -933,7 +936,7 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | C01 | Every required file in 12.1 exists, and the README contains the mode, the SLSA claim line and the image reference. | off |
 | C02 | Every `FROM`, `COPY --from=<image>` and `RUN --mount=...from=<image>` has `@sha256:<64hex>`, and every remote `ADD` has `--checksum=sha256:<64hex>` (git URLs: `#<40hex>`). The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. The Dockerfile uses no construct this checker cannot read as BuildKit does: a `# escape=` directive or a `RUN`/`COPY`/`ADD` heredoc fails closed. `--mount` specs are CSV-parsed with lowercased keys, as BuildKit does. | off |
 | C03 | Every `uses:` is a 40-hex SHA with a `# vX.Y.Z` comment. Central reusable-workflow SHAs are reachable from `D10Scot/hardened-images` `main` (compare API: `status` is `behind` or `identical`). | off / **on** |
-| C04 | `renovate.json` extends the preset at a tag and does not loosen it: no `automerge: true` outside the preset's rules, no `minimumReleaseAge` below 7 days, no `minimumReleaseAgeBehaviour` override. The fleet also reports a missing `renovate.json`. | off (also `fleet.yml`, weekly) |
+| C04 | `renovate.json` extends the preset at a tag and does not loosen it. It is an allowlist, so anything not named here is a finding. Top level: `$schema`, `extends` (exactly the preset at a release tag), `packageRules`. Inside a rule: `description`, `matchManagers`, `matchDatasources`, `matchPackageNames`, `matchDepNames`, `matchDepTypes`, `matchUpdateTypes`, `addLabels`, `automerge` (only `false`). `minimumReleaseAge` is not allowed: the preset already sets the waits, and Renovate's strict validator accepts values (`null`, or one it cannot parse) that it then applies as no wait. Every rule needs at least one `match*` key, and match and label values are lists of strings. A file that is not UTF-8 JSON with an object at its root is a finding. Duplicate keys, and any other Renovate config location (`renovate.jsonc`, `renovate.json5`, `.github/` or `.gitlab/renovate.json{,c,5}`, `.renovaterc{,.json,.jsonc,.json5}`, a `renovate` key in `package.json`), are findings. The fleet also reports a missing `renovate.json`. | off (also `fleet.yml`, weekly) |
 | C05 | The callers match the canonical templates (12.2): `permissions: {}` at top level, exact per-job permission sets, no `secrets: inherit`, no `paths`/`paths-ignore` on required workflows, `pr` and `main` guarded exactly as in the template, `pr` calling `build-image.yml` and `main` calling `publish-image.yml` at the **same** SHA. Lint compares with the templates of the central checkout it runs from; `fleet.yml` compares with `templates/` at the SHA the repo pins, which must be reachable from central `main`. | off (also `fleet.yml`, weekly) |
 | C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` whose UID is not 0 (compared as an integer, so `000:0` is root), its `EXPOSE` ports are ≥ 1024, and it copies licence notices into `/usr/share/doc/` (or `hardening.yaml` gives `notices_none_reason`). | off |
 | C07 | `hardening.yaml` matches the schema. Every `cap_add` and exception has a `reason`. `read_only: false` has a reason. Every `egress.build` host and every `build_bases` entry with `verify: none` has a reason. Exceptions have an unexpired `expires`. | off |

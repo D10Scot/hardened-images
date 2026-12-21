@@ -35,6 +35,7 @@ APP_PERMS = {
     "permission-statuses": "write",
     "permission-checks": "read",
     "permission-metadata": "read",
+    "permission-vulnerability-alerts": "read",
 }
 PASSED_ENV = {"LOG_LEVEL", "DHI_USERNAME", "DHI_TOKEN", "RENOVATE_REPOSITORIES", "RENOVATE_DRY_RUN"}
 # Names that must never reach the Renovate container. ACTIONS_* would hand the runner's OIDC and cache credentials to a
@@ -745,6 +746,68 @@ class UndatedToolPins(unittest.TestCase):
 
     def test_mutation_rule_zeroes_the_age(self):
         self.has(self.mut(lambda c: self.rule(c).update(minimumReleaseAge="0 days")), "must not change minimumReleaseAge")
+
+
+# ---------------------------------------------------------------- security updates never gain automerge (STANDARD 10.6)
+def security_override_problems(cfg) -> list[str]:
+    """Renovate copies `vulnerabilityAlerts` into `force`, which is re-applied after every packageRule, so an `automerge`
+    set there would beat the never-automerge rules for actions, the central workflow SHA and the GHCR tool pins."""
+    out = []
+
+    def walk(o, where, forced):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if forced and k == "automerge" and v is not False:
+                    out.append(f"{where}.automerge overrides every packageRule for the updates it covers")
+                walk(v, f"{where}.{k}", forced or k in ("vulnerabilityAlerts", "force"))
+        elif isinstance(o, list):
+            for n, v in enumerate(o):
+                walk(v, f"{where}[{n}]", forced)
+
+    walk(cfg, "config", False)
+    return out
+
+
+class SecurityUpdatesNeverForceAutomerge(unittest.TestCase):
+    cfgs = {n: json.loads((ROOT / n).read_text()) for n in ("renovate.json", "renovate/image.json")}
+
+    def test_neither_config_forces_automerge(self):
+        for name, cfg in self.cfgs.items():
+            self.assertEqual(security_override_problems(cfg), [], name)
+
+    def test_mutation_vulnerability_alerts_or_force_automerge(self):
+        for name, cfg in self.cfgs.items():
+            for edit in ({"vulnerabilityAlerts": {"automerge": True}}, {"force": {"automerge": True}},
+                         {"vulnerabilityAlerts": {"patch": {"automerge": True}}}):
+                probs = security_override_problems({**cfg, **edit})
+                self.assertTrue(any("overrides every packageRule" in p for p in probs), f"{name} {edit}: {probs}")
+
+
+# ---------------------------------------------------------------- the preset: security app patches are reviewed (owner, 2026-12-21)
+def security_review_problems(preset: dict) -> list[str]:
+    va = preset.get("vulnerabilityAlerts")
+    if not isinstance(va, dict) or va.get("automerge") is not False:
+        return ["the preset must set vulnerabilityAlerts.automerge to false, or a security app patch automerges"]
+    if set(va) != {"automerge"}:
+        return ["vulnerabilityAlerts may set only automerge: Renovate's other defaults (no age wait, any day) are kept"]
+    return []
+
+
+class SecurityAppPatchesAreReviewed(unittest.TestCase):
+    preset = json.loads((ROOT / "renovate/image.json").read_text())
+
+    def test_the_preset_sets_vulnerability_alerts_automerge_false(self):
+        self.assertEqual(security_review_problems(self.preset), [])
+        self.assertIs(self.preset["vulnerabilityAlerts"]["automerge"], False)
+
+    def test_mutation_removed_or_not_false(self):
+        for va in (None, {}, {"automerge": True}, {"automerge": 0}, {"automerge": None}):
+            cfg = {k: v for k, v in self.preset.items() if k != "vulnerabilityAlerts"} | ({} if va is None else {"vulnerabilityAlerts": va})
+            self.assertTrue(any("must set vulnerabilityAlerts.automerge to false" in p for p in security_review_problems(cfg)), va)
+
+    def test_mutation_another_default_overridden(self):
+        cfg = self.preset | {"vulnerabilityAlerts": {"automerge": False, "minimumReleaseAge": "7 days"}}
+        self.assertTrue(any("may set only automerge" in p for p in security_review_problems(cfg)))
 
 
 # ---------------------------------------------------------------- fleet.py discover --title (renovate.yml reuses discovery)

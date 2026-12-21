@@ -37,12 +37,12 @@ APP_PERMS = {
     "permission-metadata": "read",
     "permission-vulnerability-alerts": "read",
 }
-PASSED_ENV = {"LOG_LEVEL", "DHI_USERNAME", "DHI_TOKEN", "RENOVATE_REPOSITORIES", "RENOVATE_DRY_RUN"}
+PASSED_ENV = {"LOG_LEVEL", "DHI_USERNAME", "DHI_TOKEN", "RENOVATE_REPOSITORIES"}
 # Names that must never reach the Renovate container. ACTIONS_* would hand the runner's OIDC and cache credentials to a
 # process that executes repo-controlled config; NODE_OPTIONS and RENOVATE_ALLOWED_COMMANDS would widen what it may run.
 REJECTED_ENV = ["RENOVATE_IMAGE", "RENOVATE_TOKEN", "GITHUB_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL",
                 "ACTIONS_RUNTIME_TOKEN", "NODE_OPTIONS", "RENOVATE_ALLOWED_COMMANDS", "RENOVATE_CONFIG_FILE", "DHI_TOKEN_X", "XDHI_TOKEN",
-                "LOG_LEVEL_X", "GITHUB_COM_TOKEN", "HTTPS_PROXY", ""]
+                "LOG_LEVEL_X", "GITHUB_COM_TOKEN", "HTTPS_PROXY", "RENOVATE_DRY_RUN", ""]
 IMAGE_RE = re.compile(r"^\s*RENOVATE_IMAGE:\s*(\S+)\s*$", re.M)
 CRONS = ["37 0-2 * * 1", "37 6 * * *"]
 JOB_STEPS = {
@@ -166,8 +166,8 @@ def workflow_problems(doc: dict, text: str, ci_text: str) -> list[str]:
         env = a.get("env") or {}
         if set(env) != PASSED_ENV:
             out.append(f"renovate: step env must be exactly {sorted(PASSED_ENV)}, not {sorted(env)}")
-        if env.get("RENOVATE_DRY_RUN") != "full":
-            out.append("renovate: PHASE 1 pins RENOVATE_DRY_RUN to full (phase 2 deletes it in its own reviewed PR and this check)")
+        if "RENOVATE_DRY_RUN" in env:
+            out.append("renovate: RENOVATE_DRY_RUN is set on the Renovate step: phase 2 runs for real (going back to a dry run is a reviewed revert)")
         if env.get("RENOVATE_REPOSITORIES") != "${{ matrix.slug }}":
             out.append("renovate: RENOVATE_REPOSITORIES must be the matrix slug")
     pre = [s for s in r.get("steps") or [] if "run" in s and "APP_PRIVATE_KEY" in (s.get("env") or {})]
@@ -359,10 +359,17 @@ class RenovateWorkflow(unittest.TestCase):
             self.step(d, "renovate", RENOVATE_ACTION)["env"]["NODE_OPTIONS"] = "--require /x"
         self.has(self.mutated(m), "step env must be exactly")
 
-    def test_mutation_dry_run_removed_is_flagged_as_the_phase_1_pin(self):
+    def test_mutation_dry_run_set_on_the_step_is_flagged(self):
+        for value in ("full", "", "null"):
+            def m(d):
+                self.step(d, "renovate", RENOVATE_ACTION)["env"]["RENOVATE_DRY_RUN"] = value
+            self.has(self.mutated(m), "RENOVATE_DRY_RUN is set on the Renovate step")
+
+    def test_mutation_env_regex_lets_dry_run_through_again(self):
         def m(d):
-            self.step(d, "renovate", RENOVATE_ACTION)["env"].pop("RENOVATE_DRY_RUN")
-        self.has(self.mutated(m), "PHASE 1")
+            w = self.step(d, "renovate", RENOVATE_ACTION)["with"]
+            w["env-regex"] = w["env-regex"].replace(")$", "|RENOVATE_DRY_RUN)$")
+        self.has(self.mutated(m), "env-regex passes 'RENOVATE_DRY_RUN'")
 
     def test_mutation_preflight_removed(self):
         def m(d):
@@ -423,7 +430,7 @@ class RenovateWorkflow(unittest.TestCase):
     def regex(self):
         return self.step(self.doc, "renovate", RENOVATE_ACTION)["with"]["env-regex"]
 
-    def test_env_regex_is_anchored_and_passes_exactly_the_five(self):
+    def test_env_regex_is_anchored_and_passes_exactly_the_four(self):
         self.assertEqual(regex_problems(self.regex()), [])
         rx = re.compile(self.regex())
         names = set(PASSED_ENV) | set(REJECTED_ENV)
@@ -442,10 +449,10 @@ class RenovateWorkflow(unittest.TestCase):
         self.assertTrue(any("RENOVATE_IMAGE" in p or "RENOVATE_ALLOWED_COMMANDS" in p for p in regex_problems(wide)))
 
     def test_mutation_env_regex_trailing_wildcard_passes_suffixed_names(self):
-        self.assertTrue(any("DHI_TOKEN_X" in p for p in regex_problems(r"^(?:LOG_LEVEL|DHI_USERNAME|DHI_TOKEN\w*|RENOVATE_REPOSITORIES|RENOVATE_DRY_RUN)$")))
+        self.assertTrue(any("DHI_TOKEN_X" in p for p in regex_problems(r"^(?:LOG_LEVEL|DHI_USERNAME|DHI_TOKEN\w*|RENOVATE_REPOSITORIES)$")))
 
     def test_mutation_env_regex_misses_a_needed_variable(self):
-        self.assertTrue(any("does not pass DHI_TOKEN" in p for p in regex_problems(r"^(?:LOG_LEVEL|DHI_USERNAME|RENOVATE_REPOSITORIES|RENOVATE_DRY_RUN)$")))
+        self.assertTrue(any("does not pass DHI_TOKEN" in p for p in regex_problems(r"^(?:LOG_LEVEL|DHI_USERNAME|RENOVATE_REPOSITORIES)$")))
 
 
 # ---------------------------------------------------------------- global.js

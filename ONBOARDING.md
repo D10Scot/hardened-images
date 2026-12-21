@@ -264,7 +264,8 @@ summary. Docs-only pull request.
 Renovate runs from the central `renovate.yml` as the org-owned GitHub App `d10scot-renovate`. Nothing is installed per
 repository: the installation covers all `D10Scot` repositories (the owner's choice, KD-027). The repository needs its
 `renovate.json` from the template (step 4), and the `DHI_USERNAME` / `DHI_TOKEN` secrets are read from the central repo.
-Phase 1 is a dry-run, so no pull request appears until the central dry-run line is removed (PLAN D4).
+Renovate writes (PLAN D4 phase 2): a new repository gets a `Dependency Dashboard` issue on the next run, and ordinary pull
+requests only from a run that starts Monday 00:00-05:59 UTC (STANDARD 10.6).
 
 One-time owner setup (once for the whole fleet, not per image). Expected outputs marked `unsampled` have not been
 observed; if one differs, stop and report it.
@@ -316,11 +317,11 @@ gh secret list --repo D10Scot/hardened-images
 gh workflow run renovate.yml --repo D10Scot/hardened-images -f log_level=debug
 ```
 
-Expected after the dispatch run: `renovate / result` success; the log shows `DRY-RUN` lines; no
-`Action Required: Fix Renovate Configuration`, no 403. A `Would create branch` line appears only for an update that is
-scheduled and past its release-age wait. A 403 names the missing App scope: add it only through a reviewed pull request.
-Observed in the first dry run (50898535976): success, `dhi.io` digests resolved, no `Would create branch` line (every
-update not-scheduled or pending), and 403 on vulnerability alerts, before that permission was granted or requested.
+Expected after the dispatch run (unobserved for a real run): `renovate / result` success; no
+`Action Required: Fix Renovate Configuration`, no 403; no ordinary pull request unless the run is inside the window.
+A 403 names the missing App scope: add it only through a reviewed pull request. Observed in dry runs only: 50898535976
+(`dhi.io` digests resolved; 403 on vulnerability alerts, before that permission was granted or requested) and
+50918364788 (no configuration error; alerts of `hardened-images` readable).
 
 Dependabot alerts cover dependencies GitHub finds in a repository's own manifests, not container base images, and only
 where alerts are enabled on that repository (STANDARD 10.6).
@@ -330,8 +331,7 @@ A=<app>
 gh issue list --repo D10Scot/${A}-hardened --search "Dependency Dashboard in:title"
 ```
 
-Expected after phase 2 and the next Monday window: one issue, and no `Action Required: Fix Renovate Configuration` issue.
-In the dry-run phase the dashboard is not written.
+Expected after the next run (unobserved): one issue, and no `Action Required: Fix Renovate Configuration` issue.
 
 When Renovate bumps the central SHA, re-render the callers from the new SHA if the templates changed (C05). That is a
 human-reviewed pull request (`needs-review`).

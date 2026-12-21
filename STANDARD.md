@@ -695,7 +695,7 @@ GitHub Actions (section 10.6), so the token is the existing repository secret pa
 is the self-hosted global config: it sets one `hostRules` entry (`hostType: docker`,
 `matchHost: dhi.io`) from `process.env.DHI_USERNAME` and `process.env.DHI_TOKEN`, and
 reads nothing else from the environment. The workflow's `env-regex` lets exactly those
-two variables, `LOG_LEVEL`, `RENOVATE_REPOSITORIES` and `RENOVATE_DRY_RUN` into the
+two variables, `LOG_LEVEL` and `RENOVATE_REPOSITORIES` into the
 Renovate container, and `detectHostRulesFromEnv` is `false`. There is no Mend app, no
 Mend portal and no secret in any config file. OD-2 is superseded (section 15).
 
@@ -796,13 +796,38 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   and `37 6 * * *` (daily rebases and dashboard refresh: `updateNotScheduled` defaults to
   `true`, so existing PRs are updated outside the window while new branches wait for it).
   Runs are serialised (`concurrency: renovate`, no cancel).
-- **Phases.** Phase 1 (first merge) sets `RENOVATE_DRY_RUN: full`: Renovate logs what it
-  would do and changes nothing. Phase 2, a separate reviewed PR, deletes that line (and
-  the test that pins it). Phase 3 moves harden-runner from `audit` to `block` after its
-  egress is sampled. Observed: dry run 50898535976 succeeded and resolved `dhi.io`
-  digests; it printed no `Would create branch` line because every update was
-  not-scheduled or pending, and the alert read got 403. Not exercised: the alert
-  permission and any write (KD-009).
+- **Phases.** Phase 1 set `RENOVATE_DRY_RUN: full`: Renovate logged what it would do and
+  changed nothing. Phase 2 (real) removes that variable from the step and from `env-regex`,
+  and a test rejects its return, so Renovate writes. Phase 3 moves harden-runner from
+  `audit` to `block` after its egress is sampled. Observed, dry runs only: 50898535976
+  succeeded and resolved `dhi.io` digests (403 on the alerts); 50918364788 succeeded with no
+  configuration error and read the alerts of `hardened-images` (none found), while
+  `forward-auth-hardened` has alerts off. No write has been observed.
+- **First real run (expected from the pinned image and the dry-run logs, unobserved).**
+  Outside the window: a `Dependency Dashboard` issue per repo, no ordinary branch, and a
+  pull request only for a security update. Ordinary branches need a run that starts
+  Monday 00:00-05:59 UTC (no `timezone` is set and the container runs on UTC): the first
+  such crons after 2026-12-21 are on 2026-12-28, else 2027-01-04. A dashboard checkbox
+  bypasses the window. Limits, unchanged: `prHourlyLimit` 0 (none), `prConcurrentLimit` 10
+  per repo (`branchConcurrentLimit` unset, so also 10); security updates have their own
+  `prConcurrentLimit` 0 (none).
+- **Automerge and bot pull requests (unobserved).** The first candidate is the `dhi.io`
+  digest bump on `forward-auth-hardened`, which the preset automerges; merging it publishes
+  an image from `main`. The App's pull requests are expected to start workflows and receive
+  repository Actions secrets (GitHub withholds them from forks and Dependabot). The
+  rulesets also carry `require_extra_approval_for_unattributed_changes: true`: GitHub
+  documents it for unattributed Copilot pull requests, in public preview, with no effect at
+  0 required approvals. Whether it ever holds an App's pull request here is not known.
+- **Stopping it**, fastest first:
+  1. `gh workflow disable renovate.yml --repo D10Scot/hardened-images`, then cancel a run in
+     progress (`gh run cancel <id> --repo D10Scot/hardened-images`).
+  2. Suspend the `d10scot-renovate` installation (organisation settings, GitHub Apps).
+  3. To go back to a dry run, revert the phase 2 pull request (workflow line, `env-regex`
+     and tests together).
+
+  None of these cancels automerge already enabled on an open pull request. Per repo, list
+  them with `gh pr list --repo D10Scot/<repo> --json number,author,autoMergeRequest` and
+  run `gh pr merge <number> --disable-auto --repo D10Scot/<repo>`.
 
 ---
 
@@ -813,7 +838,7 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
 | Rebuild | `build.yml` `schedule` | weekly, Mon 03:00 UTC | Runs the full pipeline from `main`, then publishes and records the reproducibility comparison (4.6). |
 | Rescan | `rescan.yml` `schedule` | weekly, Mon 05:00 UTC, plus `workflow_dispatch` | Runs section 5 and opens or closes `cve` issues. |
 | Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online, C04, C05 and C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. C05 reads `templates/` at the central SHA that repo pins, from a full-history central checkout, only after the pin is 40 lowercase hex, the same in all three callers and reachable from central `main`; otherwise, or if a caller or `renovate.json` is missing, it is a finding. C03, C04 and C05 follow no symlink in the target: one at or above a file they read is a finding. Other checks can still follow one (C09 reads the ignore files through links); the fleet drops their findings. Issue bodies are truncated to stay within GitHub's limit. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
-| Renovate | `renovate.yml` in this repo, `schedule` | Mon 00:37, 01:37 and 02:37 UTC (the preset's `schedule: ["before 6am on monday"]` gates new branches), daily 06:37 UTC for rebases, plus `workflow_dispatch` | Opens bump PRs in this repo and every onboarded image repo, as the `d10scot-renovate` App (10.6). Phase 1 is dry-run. |
+| Renovate | `renovate.yml` in this repo, `schedule` | Mon 00:37, 01:37 and 02:37 UTC (the preset's `schedule: ["before 6am on monday"]` gates new branches), daily 06:37 UTC for rebases and security updates, plus `workflow_dispatch` | Opens bump PRs in this repo and every onboarded image repo, as the `d10scot-renovate` App (10.6). |
 
 ---
 

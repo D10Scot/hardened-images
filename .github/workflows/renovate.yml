@@ -6,13 +6,13 @@ name: renovate
 # so only a run on main can mint a token, and the token is minted per matrix job, scoped to that one repo, valid for under an hour.
 # Renovate itself runs in the digest-pinned image below, in Docker, with a closed environment: only the variables named in env-regex
 # reach the container. Missing secrets FAIL the run with a named error; they never skip it.
-# PHASE 1 (this file as first merged): RENOVATE_DRY_RUN is `full`, so Renovate logs what it would do and changes nothing.
-# Phase 2 (a separate reviewed PR) deletes that one line. First dry run: 50898535976 (STANDARD 10.6).
+# PHASE 2: Renovate writes (issues, branches, pull requests, automerge where a config allows it). RENOVATE_DRY_RUN is not set
+# and env-regex does not pass it. To stop it fast: `gh workflow disable renovate.yml` (rollback steps: STANDARD 10.6).
 
 on:
   schedule:
     - cron: "37 0-2 * * 1"  # Mondays, inside the shared preset's `before 6am on monday` window; three tries cover a skipped scheduled run
-    - cron: "37 6 * * *"    # daily: rebases and dashboard refresh only (updateNotScheduled defaults to true), no new branches outside the window
+    - cron: "37 6 * * *"    # daily: rebases and dashboard refresh (updateNotScheduled defaults to true); new branches outside the window only for security updates
   workflow_dispatch:
     inputs:
       log_level:
@@ -110,11 +110,10 @@ jobs:
           renovate-image: ${{ env.RENOVATE_IMAGE }}
           configurationFile: renovate/global.js
           token: ${{ steps.app.outputs.token }}
-          env-regex: '^(?:LOG_LEVEL|DHI_USERNAME|DHI_TOKEN|RENOVATE_REPOSITORIES|RENOVATE_DRY_RUN)$'
+          env-regex: '^(?:LOG_LEVEL|DHI_USERNAME|DHI_TOKEN|RENOVATE_REPOSITORIES)$'
         env:
           LOG_LEVEL: ${{ inputs.log_level || 'info' }}
           RENOVATE_REPOSITORIES: ${{ matrix.slug }}
-          RENOVATE_DRY_RUN: full  # phase 1: log only. Phase 2 deletes this line in its own reviewed PR.
           DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
           DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
 

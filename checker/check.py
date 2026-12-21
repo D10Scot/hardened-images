@@ -46,7 +46,7 @@ ALLOWED_FINAL_OPS = {"COPY", "ENV", "USER", "WORKDIR", "EXPOSE", "LABEL", "ENTRY
 # C04: what an image repo's renovate.json may set. Everything else is a finding; widening this needs a reviewed PR.
 C04_TOP_KEYS = frozenset({"$schema", "extends", "packageRules"})
 C04_MATCHERS = frozenset({"matchManagers", "matchDatasources", "matchPackageNames", "matchDepNames", "matchDepTypes", "matchUpdateTypes"})
-C04_RULE_KEYS = C04_MATCHERS | {"description", "automerge", "addLabels", "minimumReleaseAge"}
+C04_RULE_KEYS = C04_MATCHERS | {"description", "automerge", "addLabels"}
 C04_STRING_LISTS = C04_MATCHERS | {"addLabels"}
 # Renovate's other config file names, from config/app-strings.js in the pinned image (44.264.1); package.json is handled apart.
 OTHER_RENOVATE_CONFIGS = (
@@ -279,8 +279,6 @@ class Checker:
                     bad(f"`{k}` is not an allowed key ({where}); only {', '.join(sorted(allowed))} may be set")
                 if k == "automerge" and v is not False:
                     bad(f"automerge: true outside the preset's rules ({where})")
-                elif k == "minimumReleaseAge" and not _age_ok(str(v)):
-                    bad(f"minimumReleaseAge {v!r} is below 7 days ({where})")
                 elif k in C04_STRING_LISTS and k in allowed and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
                     bad(f"`{k}` must be a list of strings ({where})")
                 elif k in ("$schema", "description") and k in allowed and not isinstance(v, str):
@@ -604,15 +602,6 @@ class Checker:
 
 def drift(findings: list[dict]) -> int:
     return sum(1 for f in findings if f.get("kind") != "unverifiable")
-
-
-def _age_ok(v: str) -> bool:
-    # ASCII digits and spaces only: Renovate reads an age it cannot parse (a tab, say) as no wait at all.
-    m = re.fullmatch(r" *([0-9]+) *(second|minute|hour|day|week|month|year)s? *", v)
-    if not m:
-        return False
-    days = int(m.group(1)) * {"second": 1 / 86400, "minute": 1 / 1440, "hour": 1 / 24, "day": 1, "week": 7, "month": 30, "year": 365}[m.group(2)]
-    return days >= 7
 
 
 def api(path: str, token: str) -> dict | list:

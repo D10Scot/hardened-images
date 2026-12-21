@@ -88,7 +88,7 @@ MUTATIONS = {
     "C03_action_unpinned": ("C03", "not pinned to a 40-hex SHA", lambda r: sub(r / ".github/workflows/lint.yml", "@" + "0" * 40 + "  # v0.0.0", "@main")),
     "C03_action_sha_without_version_comment": ("C03", "not pinned to a 40-hex SHA with a `# vX.Y.Z` comment", lambda r: sub(r / ".github/workflows/lint.yml", "  # v0.0.0", "")),
     "C04_renovate_automerge_true": ("C04", "automerge: true outside the preset", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "packageRules": [{"matchManagers": ["github-actions"], "automerge": True}]}))),
-    "C04_renovate_release_age_one_day": ("C04", "below 7 days", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "minimumReleaseAge": "1 day"}))),
+    "C04_renovate_release_age_one_day": ("C04", "`minimumReleaseAge` is not an allowed key", lambda r: (r / "renovate.json").write_text(json.dumps({"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "minimumReleaseAge": "1 day"}))),
     "C04_alias_automergeMajor": ("C04", "`automergeMajor` is not an allowed key", _renovate({"automergeMajor": True})),
     "C04_alias_automergeMajor_in_package_rule": ("C04", "`automergeMajor` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "automergeMajor": True}]})),
     "C04_alias_automergeMinor": ("C04", "`automergeMinor` is not an allowed key", _renovate({"automergeMinor": True})),
@@ -127,7 +127,17 @@ MUTATIONS = {
     "C04_enabled_in_package_rule": ("C04", "`enabled` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "enabled": True}]})),
     "C04_object_as_matcher_value": ("C04", "`matchPackageNames` must be a list of strings", _renovate({"packageRules": [{"matchPackageNames": {"automerge": True}}]})),
     "C04_package_rules_not_a_list": ("C04", "packageRules must be a list of objects", _renovate({"packageRules": {"automerge": True}})),
-    "C04_release_age_with_a_tab": ("C04", "below 7 days", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30\tdays"}]})),
+    # `minimumReleaseAge` is not settable: Renovate reads null or a value it cannot parse as no wait at all
+    # (pinned image, util/minimum-release-age.js `durationToMs`), so every form of it is a finding.
+    "C04_release_age_tab": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30\tdays"}]})),
+    "C04_release_age_long_padding": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30" + " " * 200 + "days"}]})),
+    "C04_release_age_leading_zeros": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "0030 days"}]})),
+    "C04_release_age_trailing_newline": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30 days\n"}]})),
+    "C04_release_age_sub_day_unit": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "1000 hours"}]})),
+    "C04_release_age_number": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": 30}]})),
+    "C04_release_age_null": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": None}]})),
+    "C04_release_age_list": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": ["30 days"]}]})),
+    "C04_release_age_canonical": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30 days"}]})),
     "C04_duplicate_key": ("C04", "duplicate key `packageRules`", lambda r: (r / "renovate.json").write_text('{"extends": ["github>D10Scot/hardened-images//renovate/image#v0.0.0"], "packageRules": [], "packageRules": []}')),
     "C04_preset_tag_with_a_newline": ("C04", "extends must be exactly", lambda r: sub(r / "renovate.json", "#v0.0.0", "#v0.0.0\\n")),
     "C04_second_config_renovate.jsonc": ("C04", "a second Renovate config location", _second_config("renovate.jsonc", "{}")),
@@ -184,7 +194,7 @@ class Conformant(unittest.TestCase):
     def test_every_allowed_key_is_accepted(self):
         rule = {"description": "tighter", "matchManagers": ["github-actions"], "matchDatasources": ["docker"], "matchPackageNames": ["x/y"],
                 "matchDepNames": ["x/y"], "matchDepTypes": ["app"], "matchUpdateTypes": ["patch"], "addLabels": ["needs-review"],
-                "automerge": False, "minimumReleaseAge": "14 days"}
+                "automerge": False}
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d) / "f"
             shutil.copytree(FIXTURE, tmp)

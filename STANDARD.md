@@ -741,7 +741,10 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   effectively "merge to `main`" across every installed repo. Mitigations: the key lives
   only in the `main`-only environment; tokens are per repo and short-lived; PRs that
   touch workflows or actions are never automerged; the weekly fleet job checks the
-  central SHA (C03) and the repo settings (C12) of every onboarded image repo.
+  central SHA (C03), `renovate.json` (C04), the canonical callers against `templates/` at
+  the pinned central SHA (C05) and the repo settings (C12) of every onboarded image repo.
+  It detects after the fact, does not prevent, and does not look at other workflow files
+  (KD-027).
 - **The Renovate process.** `renovatebot/github-action`, pinned by commit SHA, runs the
   digest-pinned `RENOVATE_IMAGE` (the same pin as `ci.yml`; a test asserts byte equality)
   with `configurationFile: renovate/global.js`. The action is given no Docker socket,
@@ -773,7 +776,7 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
 | --- | --- | --- | --- |
 | Rebuild | `build.yml` `schedule` | weekly, Mon 03:00 UTC | Runs the full pipeline from `main`, then publishes and records the reproducibility comparison (4.6). |
 | Rescan | `rescan.yml` `schedule` | weekly, Mon 05:00 UTC, plus `workflow_dispatch` | Runs section 5 and opens or closes `cve` issues. |
-| Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online plus C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
+| Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online, C04, C05 and C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. C05 reads `templates/` at the central SHA that repo pins, from a full-history central checkout, only after the pin is 40 lowercase hex, the same in all three callers and reachable from central `main`; otherwise, or if a caller or `renovate.json` is missing, it is a finding. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
 | Renovate | `renovate.yml` in this repo, `schedule` | Mon 00:37, 01:37 and 02:37 UTC (the preset's `schedule: ["before 6am on monday"]` gates new branches), daily 06:37 UTC for rebases, plus `workflow_dispatch` | Opens bump PRs in this repo and every onboarded image repo, as the `d10scot-renovate` App (10.6). Phase 1 is dry-run. |
 
 ---
@@ -897,8 +900,8 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | C01 | Every required file in 12.1 exists, and the README contains the mode, the SLSA claim line and the image reference. | off |
 | C02 | Every `FROM`, `COPY --from=<image>` and `RUN --mount=...from=<image>` has `@sha256:<64hex>`, and every remote `ADD` has `--checksum=sha256:<64hex>` (git URLs: `#<40hex>`). The final stage is `dhi.io/` and not `-dev`. The `# syntax=` frontend is digest-pinned. The Dockerfile uses no construct this checker cannot read as BuildKit does: a `# escape=` directive or a `RUN`/`COPY`/`ADD` heredoc fails closed. `--mount` specs are CSV-parsed with lowercased keys, as BuildKit does. | off |
 | C03 | Every `uses:` is a 40-hex SHA with a `# vX.Y.Z` comment. Central reusable-workflow SHAs are reachable from `D10Scot/hardened-images` `main` (compare API: `status` is `behind` or `identical`). | off / **on** |
-| C04 | `renovate.json` extends the preset at a tag and does not loosen it: no `automerge: true` outside the preset's rules, no `minimumReleaseAge` below 7 days, no `minimumReleaseAgeBehaviour` override. | off |
-| C05 | The callers match the canonical templates (12.2): `permissions: {}` at top level, exact per-job permission sets, no `secrets: inherit`, no `paths`/`paths-ignore` on required workflows, `pr` and `main` guarded exactly as in the template, `pr` calling `build-image.yml` and `main` calling `publish-image.yml` at the **same** SHA. | off |
+| C04 | `renovate.json` extends the preset at a tag and does not loosen it: no `automerge: true` outside the preset's rules, no `minimumReleaseAge` below 7 days, no `minimumReleaseAgeBehaviour` override. The fleet also reports a missing `renovate.json`. | off (also `fleet.yml`, weekly) |
+| C05 | The callers match the canonical templates (12.2): `permissions: {}` at top level, exact per-job permission sets, no `secrets: inherit`, no `paths`/`paths-ignore` on required workflows, `pr` and `main` guarded exactly as in the template, `pr` calling `build-image.yml` and `main` calling `publish-image.yml` at the **same** SHA. Lint compares with the templates of the central checkout it runs from; `fleet.yml` compares with `templates/` at the SHA the repo pins, which must be reachable from central `main`. | off (also `fleet.yml`, weekly) |
 | C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` whose UID is not 0 (compared as an integer, so `000:0` is root), its `EXPOSE` ports are ≥ 1024, and it copies licence notices into `/usr/share/doc/` (or `hardening.yaml` gives `notices_none_reason`). | off |
 | C07 | `hardening.yaml` matches the schema. Every `cap_add` and exception has a `reason`. `read_only: false` has a reason. Every `egress.build` host and every `build_bases` entry with `verify: none` has a reason. Exceptions have an unexpired `expires`. | off |
 | C08 | Every `ARG *_VERSION` has a `# renovate:` annotation on the line above. In Mode S, `APP_COMMIT` is present and 40 hex. There are no version-like literals in `RUN` `curl`/`git clone` URLs. | off |

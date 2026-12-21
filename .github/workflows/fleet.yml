@@ -1,8 +1,8 @@
 name: fleet
 
 # Scheduled fleet conformance (STANDARD 11, 13; PLAN D3; docs/known-defects.md KD-008).
-# Runs checker C12 (settings and ruleset) on this repo and on every onboarded D10Scot/*-hardened repo, plus C03 online on the
-# image repos, and opens, updates or closes one `[fleet] <repo>` issue per repo here. Decision logic: scripts/fleet.py.
+# Runs checker C12 (settings and ruleset) on this repo and on every onboarded D10Scot/*-hardened repo, plus C03 online, C04
+# (renovate.json) and C05 (callers against templates/ at the central SHA each repo pins) on the image repos, and opens, updates or closes one `[fleet] <repo>` issue per repo here. Decision logic: scripts/fleet.py.
 # The checker needs to read repo admin settings, which GITHUB_TOKEN cannot do for other repos, so the reads use a GitHub App
 # installation token (Administration, Contents, Metadata: read-only) minted per job and scoped to the repo being judged.
 # Discovery lists the org's PUBLIC repos with the run's own token (an App token for discovery would have to span every installed
@@ -71,6 +71,7 @@ jobs:
         with:
           path: central
           persist-credentials: false
+          fetch-depth: 0  # C05 reads templates/ at each repo's pinned central SHA and checks that main contains it
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
         id: app
         with:
@@ -103,7 +104,7 @@ jobs:
           REQUIRED_CHECKS: ${{ matrix.required_checks }}
         run: |
           set -euo pipefail
-          args=(--repo target --slug "$SLUG" --rulesets --format json)
+          args=(--repo target --slug "$SLUG" --rulesets --format json --fleet-central central)
           if [ "$ONLINE" = true ]; then args+=(--online); fi
           if [ -n "$REQUIRED_CHECKS" ]; then args+=(--required-checks "$REQUIRED_CHECKS"); fi
           rc=0

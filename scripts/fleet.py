@@ -25,7 +25,7 @@ MARKER = "hardening.yaml"
 LABEL = "fleet"
 CENTRAL_REQUIRED_CHECKS = "ci / result"
 CENTRAL_IDS = ("C12",)          # the central repo is not an image repo: C01..C11 do not apply
-IMAGE_IDS = ("C03", "C12")      # C03 online (central SHA reachability) and C12 (settings and ruleset)
+IMAGE_IDS = ("C03", "C04", "C05", "C12")  # pins (online), renovate.json, callers against the pinned templates, settings and ruleset
 
 
 class FleetError(Exception):

@@ -81,7 +81,7 @@ Each `gh secret set` prompts for the value; expected `✓ Set Actions secret DHI
 Fleet App: installed on all ten existing repositories (KD-008). For a new repository (owner, UI): organisation
 settings, GitHub Apps, `d10scot-fleet-conformance`, Configure, Repository access, add the repository.
 
-Renovate App: also add the repository to the `d10scot-renovate` installation (same path, Configure, Repository access; step 8).
+Renovate App: nothing to add. The `d10scot-renovate` installation covers all `D10Scot` repositories (step 8, KD-027).
 The central `renovate.yml` finds the repo on its own once `hardening.yaml` is on the default branch.
 
 GHCR name collision (owner; needs `gh auth refresh -s read:packages`):
@@ -262,7 +262,7 @@ summary. Docs-only pull request.
 ## Step 8 Renovate (owner; self-hosted, STANDARD 10.6)
 
 Renovate runs from the central `renovate.yml` as the org-owned GitHub App `d10scot-renovate`. Nothing is installed per
-repository except the App's access: add the repository to the installation (step 2). The repository needs its
+repository: the installation covers all `D10Scot` repositories (the owner's choice, KD-027). The repository needs its
 `renovate.json` from the template (step 4), and the `DHI_USERNAME` / `DHI_TOKEN` secrets are read from the central repo.
 Phase 1 is a dry-run, so no pull request appears until the central dry-run line is removed (PLAN D4).
 
@@ -271,12 +271,15 @@ observed; if one differs, stop and report it.
 
 1. Create the App (UI: organisation settings, Developer settings, GitHub Apps, New). Name `d10scot-renovate`, only on this
    account, webhook off. Permissions: Metadata read; Contents write; Pull requests write; Issues write; Workflows write;
-   Commit statuses write; Checks read; everything else none. Install it on `hardened-images` and the ten `*-hardened`
-   repositories. Generate a private key and note the client id. Readback:
+   Commit statuses write; Checks read; Dependabot alerts read; everything else none. Install it on all repositories of the
+   organisation (the owner's choice, KD-027). Generate a private key and note the client id. Readback:
 
 ```bash
 gh api 'users/d10scot-renovate[bot]' --jq '{login,type}'
 # {"login":"d10scot-renovate[bot]","type":"Bot"}   (unsampled)
+gh api orgs/D10Scot/installations --jq '.installations[]|select(.app_slug=="d10scot-renovate")|{repository_selection,permissions}'
+# repository_selection "all"; permissions: checks read, contents write, issues write, metadata read, pull_requests write,
+# statuses write, workflows write, vulnerability_alerts read (read back 2026-12-21)
 ```
 
 2. Create the environment, limited to `main`:
@@ -287,7 +290,8 @@ gh api -X PUT repos/D10Scot/hardened-images/environments/renovate -F can_admins_
 gh api -X POST repos/D10Scot/hardened-images/environments/renovate/deployment-branch-policies -f name=main -f type=branch --jq '{name,type}'
 # {"name":"main","type":"branch"}   (unsampled)
 gh api repos/D10Scot/hardened-images/environments/renovate --jq '{can_admins_bypass,deployment_branch_policy}'
-# {"can_admins_bypass":false,"deployment_branch_policy":{"custom_branch_policies":true,"protected_branches":false}}   (unsampled)
+# {"can_admins_bypass":false,"deployment_branch_policy":{"custom_branch_policies":true,"protected_branches":false}}
+# (read back 2026-12-21: admins cannot bypass, custom branch policy, only `main`)
 ```
 
 3. Store the App secrets in the environment (each command prompts or reads the key; `W` is your workspace directory,
@@ -312,9 +316,14 @@ gh secret list --repo D10Scot/hardened-images
 gh workflow run renovate.yml --repo D10Scot/hardened-images -f log_level=debug
 ```
 
-Expected after the dispatch run: `renovate / result` success; the log shows `DRY-RUN` lines such as `Would create branch`;
-no `Action Required: Fix Renovate Configuration`, no 403. A 403 names the missing App scope: add it only through a
-reviewed pull request.
+Expected after the dispatch run: `renovate / result` success; the log shows `DRY-RUN` lines; no
+`Action Required: Fix Renovate Configuration`, no 403. A `Would create branch` line appears only for an update that is
+scheduled and past its release-age wait. A 403 names the missing App scope: add it only through a reviewed pull request.
+Observed in the first dry run (50898535976): success, `dhi.io` digests resolved, no `Would create branch` line (every
+update not-scheduled or pending), and 403 on vulnerability alerts, before that permission was granted or requested.
+
+Dependabot alerts cover dependencies GitHub finds in a repository's own manifests, not container base images, and only
+where alerts are enabled on that repository (STANDARD 10.6).
 
 ```bash
 A=<app>

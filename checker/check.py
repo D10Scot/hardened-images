@@ -4,8 +4,9 @@
   python -I checker/check.py --repo PATH [--online] [--slug OWNER/NAME] [--format text|json] [--fleet-central DIR]
 
 --fleet-central (fleet.yml): DIR is a full-history checkout of the central repo. C05 compares the callers with templates/
-at the central SHA the repo pins (not this checkout's), and a missing renovate.json or caller is a finding. No symlink in the
-target is followed: one at or above a file that C03, C04 or C05 reads is a finding.
+at the central SHA the repo pins (not this checkout's), and a missing renovate.json or caller is a finding. C03, C04 and C05
+follow no symlink in the target: one at or above a file they read is a finding. Other checks can still follow one (C09 reads
+the ignore files through links); fleet.py drops their findings.
 
 Exit 0: conformant. Exit 1: findings. Each finding is `<ID> <file>:<line> <message>`.
 """

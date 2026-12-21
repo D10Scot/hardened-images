@@ -4,7 +4,8 @@
   python -I checker/check.py --repo PATH [--online] [--slug OWNER/NAME] [--format text|json] [--fleet-central DIR]
 
 --fleet-central (fleet.yml): DIR is a full-history checkout of the central repo. C05 compares the callers with templates/
-at the central SHA the repo pins (not this checkout's), and a missing renovate.json or caller is a finding.
+at the central SHA the repo pins (not this checkout's), and a missing renovate.json or caller is a finding. No symlink in the
+target is followed: one at or above a file that C03, C04 or C05 reads is a finding.
 
 Exit 0: conformant. Exit 1: findings. Each finding is `<ID> <file>:<line> <message>`.
 """
@@ -90,7 +91,32 @@ class Checker:
     def unverifiable(self, cid: str, msg: str) -> None:
         self.add(cid, "-", 0, f"unverifiable: {msg}", kind="unverifiable")
 
+    def linked(self, rel: str) -> str | None:
+        """The first component of rel, below the repo root, that is a symlink."""
+        p = self.root
+        for part in Path(rel).parts:
+            p = p / part
+            if p.is_symlink():
+                return p.relative_to(self.root).as_posix()
+        return None
+
+    def refuse_link(self, cid: str, rel: str) -> bool:
+        """Fleet mode: the target is untrusted and a link can point anywhere on the runner. A finding, and nothing is read."""
+        link = self.linked(rel) if self.fleet_central else None
+        if link:
+            self.add(cid, rel, 0, f"{link} is a symlink; not followed")
+        return bool(link)
+
+    def workflows(self) -> list[Path]:
+        """The workflow files C03 may read; refused links are reported under C03."""
+        d = ".github/workflows"
+        if self.refuse_link("C03", d) or not (self.root / d).is_dir():
+            return []
+        return [p for p in sorted((self.root / d).glob("*.y*ml")) if not self.refuse_link("C03", f"{d}/{p.name}")]
+
     def read(self, rel: str) -> str | None:
+        if self.fleet_central and self.linked(rel):
+            return None
         p = self.root / rel
         return p.read_text() if p.is_file() else None
 
@@ -167,8 +193,7 @@ class Checker:
 
     # ---- C03 (offline)
     def c03(self) -> None:
-        wf = self.root / ".github" / "workflows"
-        for p in sorted(wf.glob("*.y*ml")) if wf.is_dir() else []:
+        for p in self.workflows():
             for i, line in enumerate(p.read_text().splitlines(), 1):
                 m = re.match(r"^\s*(?:-\s*)?uses:\s*(\S+)", line)
                 if not m:
@@ -184,8 +209,10 @@ class Checker:
                     self.add("C03", f".github/workflows/{p.name}", i, f"uses not pinned to a 40-hex SHA with a `# vX.Y.Z` comment: {ref}")
 
     def c03_online(self, token: str) -> None:
-        wf = self.root / ".github" / "workflows"
-        for p in sorted(wf.glob("*.y*ml")) if wf.is_dir() else []:
+        reported = len(self.findings)
+        files = self.workflows()
+        del self.findings[reported:]  # c03 has already reported any refused link
+        for p in files:
             for i, line in enumerate(p.read_text().splitlines(), 1):
                 m = re.search(r"uses:\s*D10Scot/hardened-images/\.github/workflows/\S+@([0-9a-f]{40})", line)
                 if not m or set(m.group(1)) == {"0"}:
@@ -198,6 +225,8 @@ class Checker:
 
     # ---- C04
     def c04(self) -> None:
+        if self.refuse_link("C04", "renovate.json"):
+            return
         t = self.read("renovate.json")
         if t is None:
             if self.fleet_central:  # the fleet does not run C01, so nothing else would report it
@@ -271,6 +300,8 @@ class Checker:
         callers, pins = {}, {}
         for name in ("build", "lint", "rescan"):
             rel = f".github/workflows/{name}.yml"
+            if self.refuse_link("C05", rel):
+                continue
             actual = self.read(rel)
             if actual is None:
                 self.add("C05", rel, 0, f"caller workflow is missing: {rel}")
@@ -280,9 +311,9 @@ class Checker:
             if not pins[rel]:
                 self.add("C05", rel, 0, "caller has no central SHA pin, so it cannot be compared with a template")
         refs = {r for found in pins.values() for r in found}
-        bad = sorted(r for r in refs if not re.fullmatch(r"[0-9a-f]{40}", r))
-        if bad:
-            self.add("C05", ".github/workflows", 0, f"central pin is not exactly 40 lowercase hex: {', '.join(repr(r[:60]) for r in bad)}; callers not compared")
+        bad = [rel.rsplit("/", 1)[1] for rel, found in pins.items() if any(not re.fullmatch(r"[0-9a-f]{40}", r) for r in found)]
+        if bad:  # name the files only: the ref is raw target text and this message reaches a public issue
+            self.add("C05", ".github/workflows", 0, f"central pin is not exactly 40 lowercase hex in {', '.join(bad)}; callers not compared")
             return
         if len(refs) > 1:
             where = "; ".join(f"{rel.rsplit('/', 1)[1]} {','.join(sorted({r[:12] for r in found}))}" for rel, found in pins.items() if found)

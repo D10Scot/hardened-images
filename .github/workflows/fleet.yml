@@ -6,7 +6,7 @@ name: fleet
 # The checker needs to read repo admin settings, which GITHUB_TOKEN cannot do for other repos, so the reads use a GitHub App
 # installation token (Administration, Contents, Metadata: read-only) minted per job and scoped to the repo being judged.
 # Discovery lists the org's PUBLIC repos with the run's own token (an App token for discovery would have to span every installed
-# repo, which zizmor rightly flags); a private image repo would not be found. Missing App secrets FAIL the run with a named error; they never skip it. NOT YET EXERCISED: the App does not exist yet (KD-008).
+# repo, which zizmor rightly flags); a private image repo would not be found. Missing App secrets FAIL the run with a named error; they never skip it. Running with the App since 2026-12-07 (KD-008).
 
 on:
   schedule:

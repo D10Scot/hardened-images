@@ -376,7 +376,94 @@ class PinnedTemplates(unittest.TestCase):
     def test_malformed_pins_are_refused_before_git_sees_them(self):
         for ref in (self.old.upper(), self.old[:39], self.old + "0", self.old[:12], "main", "v0.1.0", self.old + "^", f'{self.old}"'):
             found = self.judged(self.target(lint=ref))
-            self.assertOne(found, "C05", "not exactly 40 lowercase hex")
+            self.assertOne(found, "C05", "not exactly 40 lowercase hex in lint.yml")
+
+    def test_a_bad_pin_is_never_echoed(self):
+        found = self.judged(self.target(lint="SECRET-TEXT"))
+        self.assertOne(found, "C05", "not exactly 40 lowercase hex in lint.yml")
+        self.assertNotIn("SECRET-TEXT", json.dumps([f for f in found if f["id"] == "C05"]))
+
+    def test_central_head_on_a_side_branch_does_not_make_its_commits_reachable(self):
+        git(self.central, "symbolic-ref", "HEAD", "refs/heads/side")  # as a dispatched branch run; the worktree is not touched
+        self.addCleanup(git, self.central, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.assertOne(self.judged(self.target(self.side)), "C05", "not a commit reachable from central main")
+
+    def link(self, d, rel, to=None):
+        """Replace rel by a relative symlink; to=None moves the original aside, so the link resolves to faithful content."""
+        p = d / rel
+        if to is None:
+            to = d / "moved" / rel
+            to.parent.mkdir(parents=True, exist_ok=True)
+            p.rename(to)
+        else:
+            p.unlink(missing_ok=True)
+        p.symlink_to(os.path.relpath(to, p.parent))
+
+    def test_a_symlinked_caller_is_a_finding_even_when_it_points_at_faithful_text(self):
+        for rel in CALLERS:
+            d = self.target()
+            self.link(d, rel)
+            found = self.judged(d)
+            for cid in ("C03", "C05"):
+                self.assertOne(found, cid, f"{rel} is a symlink")
+
+    def test_a_symlinked_parent_directory_is_a_finding(self):
+        for parent in (".github", ".github/workflows"):
+            d = self.target()
+            self.link(d, parent)
+            found = self.judged(d)
+            for cid in ("C03", "C05"):
+                self.assertOne(found, cid, f"{parent} is a symlink")
+            self.assertEqual(sum(f["id"] == "C05" and "is a symlink" in f["message"] for f in found), 3, found)
+
+    def test_a_workflows_directory_linked_to_nothing_is_still_a_c03_finding(self):
+        d = self.target()
+        shutil.rmtree(d / ".github/workflows")
+        (d / ".github/workflows").symlink_to("nowhere")
+        self.assertOne(self.judged(d), "C03", ".github/workflows is a symlink")
+
+    def test_a_symlinked_renovate_json_is_a_finding(self):
+        d = self.target()
+        self.link(d, "renovate.json")
+        found = self.judged(d)
+        self.assertOne(found, "C04", "renovate.json is a symlink")
+        self.assertEqual(len(found), 1, found)
+
+    def test_a_link_target_is_never_read(self):
+        d = self.target()
+        secret = d / "secret"  # stands in for /proc/self/environ
+        secret.write_text("  uses: D10Scot/hardened-images/.github/workflows/x.yml@SECRET-TEXT\n  uses: evil/SECRET-TEXT@v1\n  uses: D10Scot/hardened-images/.github/workflows/x.yml@" + "c" * 40 + "\n")
+        for rel in (CALLERS[1], ".github/workflows/extra.yml", "renovate.json"):
+            self.link(d, rel, secret)
+        orig, seen = check.api, []
+        check.api = lambda path, token: seen.append(path) or {"status": "identical"}
+        try:
+            c = check.Checker(d, "D10Scot/whoami-hardened", check.dt.date(2026, 12, 4), self.central)
+            c.c03(), c.c03_online("t"), c.c04(), c.c05()
+        finally:
+            check.api = orig
+        self.assertNotIn("SECRET", json.dumps(c.findings), c.findings)
+        links = sorted((f["id"], f["file"]) for f in c.findings if "is a symlink" in f["message"])
+        self.assertEqual(links, [("C03", ".github/workflows/extra.yml"), ("C03", CALLERS[1]), ("C04", "renovate.json"), ("C05", CALLERS[1])], c.findings)
+        self.assertFalse([p for p in seen if "c" * 40 in p], f"c03_online read a pin through a link: {seen}")
+        self.assertEqual(len(seen), 3, seen)  # c03_online saw build.yml (two pins) and rescan.yml, neither link
+
+    def test_oversized_target_text_cannot_make_an_issue_body_github_refuses(self):
+        d = self.target()
+        p = d / CALLERS[2]
+        p.write_text(p.read_text() + "# " + "x" * 70_000 + "\n  uses: a/" + "y" * 70_000 + "@v1\n")
+        found = self.judged(d)
+        self.assertGreater(max(len(f["message"]) for f in found), 65536)  # the checker quotes it whole
+        body = fleet.issue_body("D10Scot/whoami-hardened", list(fleet.IMAGE_IDS), found)
+        self.assertLess(len(body), 2000, len(body))
+        self.assertIn("(truncated)", body)
+
+    def test_very_many_findings_are_cut_off_with_a_count(self):
+        many = [{"id": "C03", "file": "f" * 400, "line": n, "message": "|" * 400} for n in range(500)]
+        body = fleet.issue_body("D10Scot/x", ["C03"], many, [{"message": "unverifiable: kept"}])
+        self.assertLess(len(body), 65536, len(body))
+        self.assertRegex(body, r"\d+ more finding\(s\) omitted")
+        self.assertIn("unverifiable: kept", body)
 
     def test_caller_without_a_central_pin_is_a_finding(self):
         d = self.target()

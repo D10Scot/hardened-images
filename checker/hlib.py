@@ -347,26 +347,26 @@ def verify_block(image: str, repo: str) -> str:
     """The generated identity block for docs/VERIFY.md (STANDARD 8.3). Byte-for-byte checked by C10."""
     return f"""```bash
 IMAGE=ghcr.io/d10scot/{image}
-DIGEST=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{{{json .Manifest}}}}' | jq -r .digest)
+DIGEST=$(docker buildx imagetools inspect "${{IMAGE}}:latest" --format '{{{{json .Manifest}}}}' | jq -r .digest)
 
-# 1. Signature: signer = central reusable workflow, called from this repo's main branch
-cosign verify "$IMAGE@$DIGEST" \\
+# 1. Signature - signer is the central reusable workflow, called from the main branch of this repo
+cosign verify "${{IMAGE}}@$DIGEST" \\
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \\
   --certificate-identity-regexp '^https://github\\.com/D10Scot/hardened-images/\\.github/workflows/publish-image\\.yml@[0-9a-f]{{40}}$' \\
   --certificate-github-workflow-repository {repo} \\
   --certificate-github-workflow-ref refs/heads/main
 
-# 2. SLSA provenance (L3 shape: signer workflow differs from source repo)
-gh attestation verify "oci://$IMAGE@$DIGEST" \\
+# 2. SLSA provenance - L3 shape, the signer workflow differs from the source repo
+gh attestation verify "oci://${{IMAGE}}@$DIGEST" \\
   --repo {repo} \\
   --signer-workflow {CENTRAL}/.github/workflows/publish-image.yml \\
   --source-ref refs/heads/main \\
   --deny-self-hosted-runners
 
-# 3. SBOM (per platform digest)
-P=$(docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{{{json .Manifest}}}}' | jq -r '.manifests[]|select(.platform.architecture=="amd64").digest')
-gh attestation verify "oci://$IMAGE@$P" --repo {repo} \\
+# 3. SBOM, per platform digest
+P=$(docker buildx imagetools inspect "${{IMAGE}}@$DIGEST" --format '{{{{json .Manifest}}}}' | jq -r '.manifests[]|select(.platform.architecture=="amd64").digest')
+gh attestation verify "oci://${{IMAGE}}@$P" --repo {repo} \\
   --signer-workflow {CENTRAL}/.github/workflows/publish-image.yml \\
   --predicate-type https://spdx.dev/Document/v2.3
 ```
-(Identity strings are PROVISIONAL until sampled from a published digest; see the central STANDARD 8.2.)"""
+(Identity strings were sampled from a published image; see the central STANDARD 8.2.)"""

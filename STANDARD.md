@@ -794,7 +794,8 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   else keeps `timestamp-required`, and the image repos' preset is unchanged.
 - **Cadence.** `37 0-2 * * 1` (three tries inside the preset's `before 6am on monday`)
   and `37 6 * * *` (daily rebases and dashboard refresh: `updateNotScheduled` defaults to
-  `true`, so existing PRs are updated outside the window while new branches wait for it).
+  `true`, so existing PRs are updated outside the window while new ordinary branches wait for
+  it; security updates do not wait).
   Runs are serialised (`concurrency: renovate`, no cancel).
 - **Phases.** Phase 1 set `RENOVATE_DRY_RUN: full`: Renovate logged what it would do and
   changed nothing. Phase 2 (real) removes that variable from the step and from `env-regex`,
@@ -805,9 +806,9 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   `forward-auth-hardened` has alerts off. No write has been observed.
 - **First real run (expected from the pinned image and the dry-run logs, unobserved).**
   Outside the window: a `Dependency Dashboard` issue per repo, no ordinary branch, and a
-  pull request only for a security update. Ordinary branches need a run that starts
-  Monday 00:00-05:59 UTC (no `timezone` is set and the container runs on UTC): the first
-  such crons after 2026-12-21 are on 2026-12-28, else 2027-01-04. A dashboard checkbox
+  pull request only for a security update. An ordinary branch is created only when it is
+  processed Monday 00:00-05:59 UTC (no `timezone` is set and the container runs on UTC): the
+  first such crons after 2026-12-21 are on 2026-12-28, the next on 2027-01-04. A dashboard checkbox
   bypasses the window. Limits, unchanged: `prHourlyLimit` 0 (none), `prConcurrentLimit` 10
   per repo (`branchConcurrentLimit` unset, so also 10); security updates have their own
   `prConcurrentLimit` 0 (none).
@@ -815,9 +816,9 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   digest bump on `forward-auth-hardened`, which the preset automerges; merging it publishes
   an image from `main`. The App's pull requests are expected to start workflows and receive
   repository Actions secrets (GitHub withholds them from forks and Dependabot). The
-  rulesets also carry `require_extra_approval_for_unattributed_changes: true`: GitHub
-  documents it for unattributed Copilot pull requests, in public preview, with no effect at
-  0 required approvals. Whether it ever holds an App's pull request here is not known.
+  rulesets also carry `require_extra_approval_for_unattributed_changes: true`: GitHub's
+  API schema describes that field as covering a pull request Copilot opens without a human
+  collaborator, requiring one more approval only "if a non-zero approval count is required". Whether it ever holds an App's pull request here is not known.
 - **Stopping it**, fastest first:
   1. `gh workflow disable renovate.yml --repo D10Scot/hardened-images`, then cancel a run in
      progress (`gh run cancel <id> --repo D10Scot/hardened-images`).

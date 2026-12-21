@@ -16,6 +16,9 @@
   "automergeStrategy": "squash",
   "rebaseWhen": "behind-base-branch",
   "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "automerge": false
+  },
   "prHourlyLimit": 0,
   "customManagers": [
     {

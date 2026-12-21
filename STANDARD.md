@@ -34,7 +34,7 @@ threat model (D2) and extend it:
 | --- | --- | --- |
 | T1 | Upstream tag re-pointed | Every base image, source ref, binary and action is pinned by digest or commit. Bumps arrive as Renovate PRs after a 7-day minimum release age (except `dhi.io` digests, 10.5, and security updates, 10.6, which do not wait). |
 | T2 | Compromised maintainer or upstream build | Mode S rebuilds from source at a pinned commit with locked dependencies. Mode R verifies upstream signatures against a pinned identity. Mode W accepts only vendor L3 provenance that we verify ourselves. |
-| T3 | Unpatched CVEs | Trivy and Grype gate every build. A weekly rescan opens an issue. Base digests and app patches automerge once green. |
+| T3 | Unpatched CVEs | Trivy and Grype gate every build. A weekly rescan opens an issue. Base digests and app patches automerge once green; security patches to apps are reviewed by a human (10.6). |
 | T4 | Blast radius after compromise | DHI runtime bases with no shell and no package manager, UID 65532, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, and no setuid binaries. |
 | T5 | Compromised GitHub Action | Every action is pinned to a SHA, bumps get a human review, permissions are least-privilege, harden-runner audits egress, and zizmor lints every workflow. |
 | T6 | A forged "our" image | Keyless cosign signatures and GitHub attestations whose signer is the central reusable workflow, bound to the caller repo and `refs/heads/main`. |
@@ -636,6 +636,8 @@ Image repos pin the preset to a central release tag. The preset contains:
 - `automergeType: "pr"`, `platformAutomerge: true`, `automergeStrategy: "squash"`, and
   `rebaseWhen: "behind-base-branch"`, which is needed with strict required checks.
 - `osvVulnerabilityAlerts: true`.
+- `vulnerabilityAlerts: {"automerge": false}` (owner decision 2026-12-21, 10.6): a security
+  update never automerges, a security patch to an app included.
 - `packageRules`, in this order (later rules override earlier ones):
   1. Everything: `automerge: false`.
   2. `matchDatasources: ["docker"]`, `matchUpdateTypes: ["digest", "pinDigest"]` →
@@ -741,18 +743,22 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   permission. In both, Renovate's `vulnerabilityAlerts` defaults drop the release-age wait
   (`minimumReleaseAge: null`, so also the 14-day wait for actions) and the Monday
   `schedule`. They do not set `automerge`, so the `packageRules` still decide it: actions,
-  the central workflow SHA and the GHCR tool pins stay un-automerged, while a security
-  patch of a preset `app` dependency would automerge without the 7-day wait. That needs
-  an `app` datasource that OSV or a GitHub alert covers (for example PyPI, npm, Go). Mode
-  S requires `datasource=github-tags` (`scripts/scan_tools.py` `upstream`), which OSV does
-  not map and which a GitHub alert reaches only through the `actions` ecosystem (an alert
-  for that same repository used as an action in the image repo's workflows). So today's
-  onboarded image, `forward-auth-hardened` (Mode S), is not affected in practice; a future
-  Mode R or W image could be. Because Renovate applies `vulnerabilityAlerts` over every
-  rule, neither central config may set `automerge` there (a test asserts it). What C04
-  rejects in an image repo's `renovate.json` is in section 13; its gaps with nested
-  settings are issue #31. Checked in the pinned image's source and rule engine
-  (44.264.1); no security update has been observed.
+  the central workflow SHA and the GHCR tool pins stay un-automerged. **Security patches
+  to apps need human review** (owner decision 2026-12-21): the preset sets
+  `vulnerabilityAlerts: {"automerge": false}` and nothing else there, so security updates
+  still skip the age wait and can be raised on any day. It holds for both sources, GitHub
+  alerts and OSV. Ordinary app patches and `dhi.io` digests automerge as before. Image
+  repos get this only when they extend a central tag that contains it; at `v0.1.0`, which
+  they extend today, a security patch of an `app` dependency that OSV or a GitHub alert
+  covers would still automerge. Mode S requires `datasource=github-tags`
+  (`scripts/scan_tools.py` `upstream`), which OSV does not map and which a GitHub alert
+  reaches only through the `actions` ecosystem, so `forward-auth-hardened` (Mode S) is not
+  affected in practice meanwhile. Because Renovate applies `vulnerabilityAlerts` over
+  every rule, neither central config may set `automerge` to anything but `false` there (a
+  test asserts it). The key belongs to the preset, not to an image repo's `renovate.json`;
+  what C04 rejects there is in section 13, and its gaps with nested settings are issue #31.
+  Checked in the pinned image's own code (44.264.1: both alert sources through to the
+  resolved update); no security update has been observed.
 - **Key and environment.** The App's client id and private key are secrets of the GitHub
   environment `renovate`, whose deployment branch policy allows only `main`, with no
   required reviewers and `can_admins_bypass: false`. The workflow triggers are

@@ -783,6 +783,33 @@ class SecurityUpdatesNeverForceAutomerge(unittest.TestCase):
                 self.assertTrue(any("overrides every packageRule" in p for p in probs), f"{name} {edit}: {probs}")
 
 
+# ---------------------------------------------------------------- the preset: security app patches are reviewed (owner, 2026-12-21)
+def security_review_problems(preset: dict) -> list[str]:
+    va = preset.get("vulnerabilityAlerts")
+    if not isinstance(va, dict) or va.get("automerge") is not False:
+        return ["the preset must set vulnerabilityAlerts.automerge to false, or a security app patch automerges"]
+    if set(va) != {"automerge"}:
+        return ["vulnerabilityAlerts may set only automerge: Renovate's other defaults (no age wait, any day) are kept"]
+    return []
+
+
+class SecurityAppPatchesAreReviewed(unittest.TestCase):
+    preset = json.loads((ROOT / "renovate/image.json").read_text())
+
+    def test_the_preset_sets_vulnerability_alerts_automerge_false(self):
+        self.assertEqual(security_review_problems(self.preset), [])
+        self.assertIs(self.preset["vulnerabilityAlerts"]["automerge"], False)
+
+    def test_mutation_removed_or_not_false(self):
+        for va in (None, {}, {"automerge": True}, {"automerge": 0}, {"automerge": None}):
+            cfg = {k: v for k, v in self.preset.items() if k != "vulnerabilityAlerts"} | ({} if va is None else {"vulnerabilityAlerts": va})
+            self.assertTrue(any("must set vulnerabilityAlerts.automerge to false" in p for p in security_review_problems(cfg)), va)
+
+    def test_mutation_another_default_overridden(self):
+        cfg = self.preset | {"vulnerabilityAlerts": {"automerge": False, "minimumReleaseAge": "7 days"}}
+        self.assertTrue(any("may set only automerge" in p for p in security_review_problems(cfg)))
+
+
 # ---------------------------------------------------------------- fleet.py discover --title (renovate.yml reuses discovery)
 class DiscoverTitle(unittest.TestCase):
     def run_discover(self, title):

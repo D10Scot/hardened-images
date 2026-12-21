@@ -2006,6 +2006,9 @@ def automerge_problems(name: str, cfg: dict, profiles: list[dict]) -> list[str]:
         out.append(f"{name}: top-level extends changed; a preset can turn automerge on where this test cannot see it")
     if any("extends" in d for path, d in _dicts(cfg) if path):
         out.append(f"{name}: nested extends can pull in :automergeAll")
+    if any("packageRules" in d for path, d in _dicts(cfg) if path):
+        # getManagerConfig appends a manager block's rules AFTER the top-level ones, so they win.
+        out.append(f"{name}: nested packageRules are applied after the top-level rules")
     out += [f"{name}: automerge is effective for {d}" for d in profiles if effective_automerge(cfg, d)]
     return out
 
@@ -2065,6 +2068,12 @@ class ActionsAndToolPinsNeverAutomerge(unittest.TestCase):
                      lambda c: c.update(force={"extends": [":automergeAll"]}),
                      lambda c: c["packageRules"].append({"matchManagers": ["github-actions"], "extends": [":automergeAll"]})):
             self.assert_flagged(edit, "nested extends")
+
+    def test_mutation_nested_package_rules(self):
+        for edit in (lambda c: c.update({"github-actions": {"packageRules": [{"automerge": True}]}}),
+                     lambda c: c.update(patch={"packageRules": [{"automerge": True}]}),
+                     lambda c: c["packageRules"].append({"matchManagers": ["github-actions"], "packageRules": [{"automerge": True}]})):
+            self.assert_flagged(edit, "nested packageRules")
 
     def test_mutation_top_level_preset_added(self):
         self.assert_flagged(lambda c: c["extends"].append(":automergeAll"), "top-level extends changed")

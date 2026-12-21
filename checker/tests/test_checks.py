@@ -127,8 +127,8 @@ MUTATIONS = {
     "C04_enabled_in_package_rule": ("C04", "`enabled` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "enabled": True}]})),
     "C04_object_as_matcher_value": ("C04", "`matchPackageNames` must be a list of strings", _renovate({"packageRules": [{"matchPackageNames": {"automerge": True}}]})),
     "C04_package_rules_not_a_list": ("C04", "packageRules must be a list of objects", _renovate({"packageRules": {"automerge": True}})),
-    # `minimumReleaseAge` is not settable: Renovate reads null or a value it cannot parse as no wait at all
-    # (pinned image, util/minimum-release-age.js `durationToMs`), so every form of it is a finding.
+    # `minimumReleaseAge` is not settable, in any form. In the pinned image (44.264.1) `renovate-config-validator --strict`
+    # accepts null, "soon" and "30\tdays" (it rejects a number), and `durationToMs` reads all three as no wait at all.
     "C04_release_age_tab": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30\tdays"}]})),
     "C04_release_age_long_padding": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "30" + " " * 200 + "days"}]})),
     "C04_release_age_leading_zeros": ("C04", "`minimumReleaseAge` is not an allowed key", _renovate({"packageRules": [{"matchManagers": ["github-actions"], "minimumReleaseAge": "0030 days"}]})),

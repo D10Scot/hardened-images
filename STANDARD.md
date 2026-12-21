@@ -441,11 +441,11 @@ signed GitHub attestations replace them.
 
 ### 8.2 Signer identity
 
-**PROVISIONAL (PLAN task C1).** The Fulcio GitHub principal puts the **reusable
+The Fulcio GitHub principal puts the **reusable
 workflow's** `job_workflow_ref` in the certificate SAN. For the signing job that is
-`publish-image.yml`, including when it is reached through the nesting in section 4. This was read in
-`fulcio/pkg/identity/github/principal.go` but not yet sampled from a SHA-pinned cross-repo
-call. Expected values for image repo `D10Scot/<app>-hardened`:
+`publish-image.yml`. Sampled from a SHA-pinned cross-repo call on 2026-12-21
+(`D10Scot/forward-auth-hardened` publish run 50908384283: SAN ending `@<40-hex>`, issuer,
+source repository and `refs/heads/main` as below). Expected values for image repo `D10Scot/<app>-hardened`:
 
 - SAN: `https://github.com/D10Scot/hardened-images/.github/workflows/publish-image.yml@<40-hex sha>`
 - Issuer: `https://token.actions.githubusercontent.com`
@@ -461,32 +461,34 @@ central `main`.
 
 ```bash
 IMAGE=ghcr.io/d10scot/<app>
-DIGEST=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)
+DIGEST=$(docker buildx imagetools inspect "${IMAGE}:latest" --format '{{json .Manifest}}' | jq -r .digest)
 
 # 1. Signature: signer = central reusable workflow, called from this repo's main branch
-cosign verify "$IMAGE@$DIGEST" \
+cosign verify "${IMAGE}@$DIGEST" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/D10Scot/hardened-images/\.github/workflows/publish-image\.yml@[0-9a-f]{40}$' \
   --certificate-github-workflow-repository D10Scot/<app>-hardened \
   --certificate-github-workflow-ref refs/heads/main
 
 # 2. SLSA provenance (L3 shape: signer workflow differs from source repo)
-gh attestation verify "oci://$IMAGE@$DIGEST" \
+gh attestation verify "oci://${IMAGE}@$DIGEST" \
   --repo D10Scot/<app>-hardened \
   --signer-workflow D10Scot/hardened-images/.github/workflows/publish-image.yml \
   --source-ref refs/heads/main \
   --deny-self-hosted-runners
 
 # 3. SBOM (per platform digest)
-P=$(docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Manifest}}' | jq -r '.manifests[]|select(.platform.architecture=="amd64").digest')
-gh attestation verify "oci://$IMAGE@$P" --repo D10Scot/<app>-hardened \
+P=$(docker buildx imagetools inspect "${IMAGE}@$DIGEST" --format '{{json .Manifest}}' | jq -r '.manifests[]|select(.platform.architecture=="amd64").digest')
+gh attestation verify "oci://${IMAGE}@$P" --repo D10Scot/<app>-hardened \
   --signer-workflow D10Scot/hardened-images/.github/workflows/publish-image.yml \
   --predicate-type https://spdx.dev/Document/v2.3
 ```
 
-The exact strings (the regexp and the SPDX predicate type) are finalised by PLAN task
-C1 from a real `cosign verify -o json` and `gh attestation verify --format json` sample.
-The checker (C10) then pins `docs/VERIFY.md` to the generated template.
+The exact strings (the regexp and the SPDX predicate type) were sampled with these commands
+against the published `forward-auth` digest on 2026-12-21; verification with the wrong
+workflow repository or the wrong signer workflow was rejected. Variables are braced
+(`${IMAGE}:latest`) because zsh reads `$IMAGE:latest` as a modifier and mangles the reference.
+The checker (C10) pins `docs/VERIFY.md` to the generated template.
 
 ### 8.4 SLSA claims
 
@@ -851,8 +853,8 @@ because the condition inside the central workflow checks `github.event_name` and
 `github.ref`, which the caller cannot forge. The `pr` and `main` jobs **MUST** pin the
 same central SHA (C05).
 Required check names (as GitHub renders them): `pr / result` from `build.yml` and
-`lint / result` from `lint.yml`. **PROVISIONAL** until PLAN task C1 captures the exact
-names from a real run.
+`lint / result` from `lint.yml`. Both names were read from real pull request check runs
+(`D10Scot/forward-auth-hardened`, app id 15368).
 
 ### 12.3 Repository ruleset and settings (needed for automerge)
 
@@ -949,7 +951,7 @@ The central repo is held to the same standard as the image repos, adapted to it.
 | OD-2 | The Mend-hosted Renovate app needs the DHI token in the Mend portal's org secrets (10.4). | SUPERSEDED 2026-12-08: Renovate is self-hosted in GitHub Actions (10.6) and reads the `DHI_*` repo secrets. No Mend app or portal. |
 | OD-3 | A permanent canary caller repo is needed to sample identities across repos (PLAN C1). The proposed name, `D10Scot/canary-hardened`, does not follow the `<app>-hardened` naming rule. Alternative: use the first real image repo as the sample. | Use the first real image repo. No extra repo. |
 | OD-4 | Vulnerability DB source. Option 1: upstream DBs, which scanners verify themselves. Option 2: make `ghcr.io/d10scot/trivy-db` and `trivy-java-db` public, or grant every `*-hardened` repo read access, to reuse docker-ansible's mirror. | Option 1, upstream DBs. |
-| A-1 | The SAN and check-name shapes in 8.2 and 12.2 are PROVISIONAL, and so is the nested `./` resolution in section 4. | Confirmed in PLAN C1. |
+| A-1 | The SAN and check-name shapes in 8.2 and 12.2 were sampled cross-repo on 2026-12-21 (`forward-auth-hardened`). The nested `./` resolution in section 4 is still PROVISIONAL (unsampled; no workflow relies on it). | `./`: unsampled. |
 | A-2 | harden-runner `block` mode works on `ubuntu-24.04-arm` (not stated by upstream). | Use audit mode on arm64 until sampled (PLAN C6). |
 
 ---

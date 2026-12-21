@@ -88,6 +88,19 @@ class RenderFromScratch(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, (ROOT / "fixture/docs/VERIFY.md").read_text())
 
+    def test_verify_commands_brace_variables_before_a_colon(self):
+        # zsh reads `$IMAGE:latest` as the `:l` modifier and yields `...<image>atest` (a broken reference).
+        unbraced = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*:")
+        standard = (ROOT / "STANDARD.md").read_text()
+        section = standard[standard.index("### 8.3 "):standard.index("### 8.4 ")]
+        commands = section[section.index("```bash"):section.index("\n```\n")]
+        for name, text in (("checker/hlib.py verify_block", check.hlib.verify_block("app", "O/app-hardened")),
+                           ("STANDARD.md 8.3 commands", commands),
+                           ("fixture/docs/VERIFY.md", (ROOT / "fixture/docs/VERIFY.md").read_text())):
+            with self.subTest(name):
+                self.assertEqual(unbraced.findall(text), [], f"{name}: unbraced `$VAR:` is a zsh modifier; write `${{VAR}}:`")
+                self.assertIn('"${IMAGE}:latest"', text)
+
     def test_render_verify_default_slug_is_the_image_repo(self):
         r = subprocess.run([str(ROOT / "scripts/render-verify.sh"), "sonarr"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

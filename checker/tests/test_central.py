@@ -1047,6 +1047,10 @@ class OsvGate(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("exactly one `ARG APP_COMMIT=`", r.stdout)
         self.assertEqual(self.upstream(ok + f"{ann}ARG APP_VERSION=v2\n").returncode, 1)
+        # a marked component is not a second app annotation (STANDARD 10.2); an unmarked one still is
+        component = f"FROM y\n# renovate: component datasource=github-tags depName=c/d\nARG WEB_VERSION=v2\nARG WEB_COMMIT={c2}\n"
+        self.assertEqual(self.upstream(ok + component).returncode, 0)
+        self.assertEqual(self.upstream(ok + component.replace("component ", "")).returncode, 1)
 
     def two_ghsa(self):
         return osv_doc("", ids=("GO-2026-0001", "GHSA-aaaa-bbbb-cccc", "GHSA-dddd-eeee-ffff"))
@@ -1968,6 +1972,12 @@ ALLOWED_AUTOMERGE_RULES = {
 }
 
 
+CENTRAL_CUSTOM_MANAGERS = [
+    {'customType': 'regex', 'description': 'Tool images pinned as `image:tag@sha256:...` in workflow env blocks (every workflow that carries one, the generated publish-image.yml included, so a bump lands in one branch and gen-workflows --check stays green)', 'managerFilePatterns': ['/^\\.github/workflows/(ci|build-image|lint-image|rescan-image|publish-image|renovate)\\.yml$/'], 'matchStrings': ['[A-Z_]+_IMAGE: (?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})'], 'datasourceTemplate': 'docker'},
+    {'customType': 'regex', 'description': 'cosign release passed to sigstore/cosign-installer (same file set as the tool images plus workflows-src)', 'managerFilePatterns': ['/^\\.github/workflows/(ci|build-image|rescan-image|publish-image)\\.yml$/', '/^workflows-src/.+\\.yml$/'], 'matchStrings': ['cosign-release: (?<currentValue>v[0-9][^\\s]*)'], 'depNameTemplate': 'sigstore/cosign', 'datasourceTemplate': 'github-releases'},
+]
+
+
 def _dicts(o, path=()):
     """Every dict in the config with the keys that lead to it."""
     if isinstance(o, dict):
@@ -1992,6 +2002,58 @@ def _never_automerges_actions(rule: dict) -> bool:
     return _exact(core) == _exact({"matchManagers": ["github-actions"], "automerge": False})
 
 
+# What decides what those rules match, which files are read at all, and how a green PR gets merged. All of it is exact.
+def _regex_manager(description: str, match: str, dep_type: str) -> dict:
+    return {"customType": "regex", "description": description, "managerFilePatterns": ["/(^|/)Dockerfile$/"],
+            "matchStrings": [match], "depTypeTemplate": dep_type}
+
+
+_FIELDS = r"datasource=(?<datasource>\S+) depName=(?<depName>\S+)( versioning=(?<versioning>\S+))?( extractVersion=(?<extractVersion>\S+))?\s+"
+APP_MATCH = "# renovate: " + _FIELDS + r"ARG APP_VERSION=(?<currentValue>\S+)(\s+ARG APP_COMMIT=(?<currentDigest>[0-9a-f]{40}))?"
+COMPONENT_MATCH = ("# renovate: component " + _FIELDS
+                   + r"ARG [A-Z0-9_]+_VERSION=(?<currentValue>\S+)(\s+ARG [A-Z0-9_]+_COMMIT=(?<currentDigest>[0-9a-f]{40}))?")
+PRESET_CUSTOM_MANAGERS = [
+    _regex_manager("Annotated upstream version + commit pair in the Dockerfile (STANDARD 6.2)", APP_MATCH, "app"),
+    _regex_manager("Annotated extra source component pinned next to the app: version, optionally with its commit (STANDARD 10.2)",
+                   COMPONENT_MATCH, "component"),
+]
+COMPONENT_RULE = {"description": "Extra source components never automerge", "matchDepTypes": ["component"], "automerge": False,
+                  "addLabels": ["needs-review"]}
+MONDAY_UTC = {"schedule": ["* * * * 1"], "timezone": "UTC"}
+# Top-level values the two central configs must have; a key in the second set and not listed here must be absent.
+PINNED_TOP = {
+    "renovate/image.json": {**MONDAY_UTC, "automergeType": "pr", "platformAutomerge": True,
+                            "enabledManagers": ["dockerfile", "github-actions", "custom.regex"]},
+    "renovate.json": MONDAY_UTC,
+}
+PINNED_KEYS = frozenset({"schedule", "timezone", "automergeType", "platformAutomerge", "ignoreTests", "enabledManagers"})
+OVERRIDE_KEYS = frozenset({"depType", "overrideDatasource", "overrideDepName", "overridePackageName"})
+
+
+def matching_problems(name: str, cfg: dict) -> list[str]:
+    out = []
+    if name == "renovate/image.json":
+        if _exact(cfg.get("customManagers")) != _exact(PRESET_CUSTOM_MANAGERS):
+            out.append(f"{name}: customManagers are not exactly the allowed ones (they decide which dependencies are `app`)")
+        rules = cfg.get("packageRules", [])
+        last_on = max((n for n, r in enumerate(rules) if _on(r)), default=-1)
+        if [n > last_on for n, r in enumerate(rules) if _exact(r) == _exact(COMPONENT_RULE)] != [True]:
+            out.append(f"{name}: no single component never-automerge rule after the last rule that turns automerge on")
+    elif _exact(cfg.get("customManagers")) != _exact(CENTRAL_CUSTOM_MANAGERS):
+        out.append(f"{name}: customManagers are not exactly the allowed ones (they decide which dependencies are `app`)")
+    want = PINNED_TOP[name]
+    for k in sorted(PINNED_KEYS):
+        if _exact(cfg.get(k)) != _exact(want.get(k)):
+            out.append(f"{name}: top-level {k} must be {_exact(want.get(k))}")
+    for path, d in _dicts(cfg):
+        for k in sorted(d.keys() & OVERRIDE_KEYS):
+            out.append(f"{name}: `{k}` rewrites what the automerge rules match, at {'.'.join(path) or 'top level'}")
+        if path:
+            for k in sorted(d.keys() & PINNED_KEYS):
+                out.append(f"{name}: `{k}` set below the top level, at {'.'.join(path)}")
+    return out
+
+
 def automerge_problems(name: str, cfg: dict) -> list[str]:
     out = []
     if cfg.get("extends") != KNOWN_EXTENDS[name]:
@@ -2008,7 +2070,7 @@ def automerge_problems(name: str, cfg: dict) -> list[str]:
     last_on = max((n for n, r in enumerate(rules) if _on(r)), default=None)
     if last_on is not None and not any(_never_automerges_actions(r) for r in rules[last_on + 1:]):
         out.append(f"{name}: no github-actions never-automerge rule after the last rule that turns automerge on")
-    return out
+    return out + matching_problems(name, cfg)
 
 
 class CentralAutomergeIsAnExactList(unittest.TestCase):
@@ -2073,6 +2135,90 @@ class CentralAutomergeIsAnExactList(unittest.TestCase):
 
     def test_mutation_top_level_preset_added(self):
         self.assert_flagged(lambda c: c["extends"].append(":automergeAll"), "top-level extends changed")
+
+    def test_mutation_custom_managers_changed(self):
+        def second_app(c):
+            c["customManagers"].append({**c["customManagers"][0], "matchStrings": ["ARG X_VERSION=(?<currentValue>\\S+)"], "depTypeTemplate": "app"})
+        edits = [second_app,
+                 lambda c: c["customManagers"][-1].update(depTypeTemplate="app"),
+                 lambda c: c["customManagers"][0].update(matchStrings=["ARG [A-Z]+_VERSION=(?<currentValue>\\S+)"]),
+                 lambda c: c["customManagers"][0].update(managerFilePatterns=["/.*/"]),
+                 lambda c: c["customManagers"][0].update(datasourceTemplate="npm"),
+                 lambda c: c.pop("customManagers")]
+        for edit in edits:
+            self.assert_flagged(edit, "customManagers are not exactly")
+
+    def test_mutation_component_marker_dropped(self):
+        self.assert_flagged(lambda c: c["customManagers"][1].update(matchStrings=[c["customManagers"][1]["matchStrings"][0].replace("component ", "")]),
+                            "customManagers are not exactly", names=("renovate/image.json",))
+
+    def test_mutation_component_rule_removed_weakened_or_moved_first(self):
+        def rule(c):
+            return next(r for r in c["packageRules"] if r.get("matchDepTypes") == ["component"])
+
+        def move(c):
+            r = rule(c)
+            c["packageRules"].remove(r)
+            c["packageRules"].insert(0, r)
+        for edit in (lambda c: c["packageRules"].remove(rule(c)), lambda c: rule(c).pop("addLabels"), lambda c: rule(c).pop("automerge"),
+                     lambda c: rule(c).update(matchUpdateTypes=["major"]), move):
+            self.assert_flagged(edit, "component never-automerge rule", names=("renovate/image.json",))
+
+    def test_mutation_match_override_keys(self):
+        for key in sorted(OVERRIDE_KEYS):
+            self.assert_flagged(lambda c: c.setdefault("packageRules", []).append({"matchDepNames": ["a/b"], key: "app"}), f"`{key}` rewrites")
+            self.assert_flagged(lambda c: c.update({key: "app"}), f"`{key}` rewrites")
+
+    def test_mutation_how_automerge_happens(self):
+        for key, value in (("ignoreTests", True), ("ignoreTests", False), ("automergeType", "branch"), ("platformAutomerge", False)):
+            self.assert_flagged(lambda c: c.update({key: value}), f"top-level {key} must be")
+            for edit in (lambda c: c.setdefault("packageRules", []).append({"matchDepTypes": ["app"], key: value}),
+                         lambda c: c.update(vulnerabilityAlerts={key: value})):
+                self.assert_flagged(edit, f"`{key}` set below the top level")
+        for key in ("automergeType", "platformAutomerge"):
+            self.assert_flagged(lambda c: c.pop(key), f"top-level {key} must be", names=("renovate/image.json",))
+
+    def test_mutation_managers_widened_or_unrestricted(self):
+        for edit in (lambda c: c.pop("enabledManagers"), lambda c: c["enabledManagers"].append("npm"), lambda c: c.update(enabledManagers=["npm"])):
+            self.assert_flagged(edit, "top-level enabledManagers must be", names=("renovate/image.json",))
+        self.assert_flagged(lambda c: c.update(enabledManagers=["github-actions"]), "top-level enabledManagers must be", names=("renovate.json",))
+
+    def test_mutation_window_narrowed(self):
+        for edit in ({"schedule": ["before 6am on monday"]}, {"schedule": ["* 0-5 * * 1"]}, {"schedule": ["at any time"]}, {"timezone": "Europe/London"}):
+            self.assert_flagged(lambda c: c.update(edit), f"top-level {next(iter(edit))} must be")
+
+
+# ---------------------------------------------------------------- app and component annotations (STANDARD 10.2)
+# Python's `re` accepts patterns RE2 rejects, so this only pins which annotation each pattern takes; the patterns were run
+# in the pinned image's own extraction.
+class ComponentAnnotation(unittest.TestCase):
+    managers = json.loads((ROOT / "renovate/image.json").read_text())["customManagers"]
+    c1, c2 = "a" * 40, "b" * 40
+
+    def deps(self, dockerfile: str) -> list[tuple[str, str, str, str | None]]:
+        out = []
+        for cm in self.managers:
+            for m in re.finditer(_py(cm["matchStrings"][0]), dockerfile):
+                out.append((cm["depTypeTemplate"], m["depName"], m["currentValue"], m["currentDigest"]))
+        return out
+
+    def test_the_app_is_extracted_once_and_each_marked_component_as_component(self):
+        df = ("# renovate: datasource=github-tags depName=a/app versioning=loose\n"
+              f"ARG APP_VERSION=v1\nARG APP_COMMIT={self.c1}\n"
+              "# renovate: component datasource=github-tags depName=a/web versioning=loose\n"
+              f"ARG WEB_VERSION=v2\nARG WEB_COMMIT={self.c2}\n"
+              "# renovate: component datasource=github-tags depName=F/F extractVersion=^n(?<version>.*)$\n"
+              "ARG FFMPEG_VERSION=9.1\n")
+        self.assertEqual(self.deps(df), [("app", "a/app", "v1", self.c1), ("component", "a/web", "v2", self.c2), ("component", "F/F", "9.1", None)])
+
+    def test_an_unmarked_component_is_not_tracked_and_never_becomes_the_app(self):
+        df = f"# renovate: datasource=github-tags depName=a/web\nARG WEB_VERSION=v2\nARG WEB_COMMIT={self.c2}\n"
+        self.assertEqual(self.deps(df), [])
+
+    def test_the_marker_above_the_app_arg_fails_safe_as_a_component(self):
+        df = "# renovate: component datasource=github-tags depName=a/app\nARG APP_VERSION=v1\n"
+        self.assertEqual(self.deps(df), [("component", "a/app", "v1", None)])
+
 
 if __name__ == "__main__":
     unittest.main()

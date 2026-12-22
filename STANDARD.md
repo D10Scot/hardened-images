@@ -577,7 +577,9 @@ exceptions: []               # {rule: <checker id or 9.1 item>, reason: "...", e
 
 **Go modules under egress `block`** (issue #38; documentation, no checker rule). `proxy.golang.org`
 redirects some module downloads to `storage.googleapis.com`. Do not declare that host: anyone can
-put a bucket there, and egress applies to every `RUN` of the job.
+put a bucket there, and a declared host is open to every `RUN` of the job that has the network
+(`--network=none` steps are exempt). `github.com`, in the baseline, is also a host where anyone can
+publish; the gain is not adding a second one. `go.sum` verifies the content whichever route is used.
 
 - Set `GOPROXY="https://proxy.golang.org|direct"` in the build stage. The separator is a **pipe**:
   with a comma Go falls back only on 404 or 410, with a pipe on any error, a refused redirect
@@ -588,9 +590,11 @@ put a bucket there, and egress applies to every `RUN` of the job.
 - **Download with the network, run third-party code without it.** Only the dependency downloads
   (`go mod download`, `npm ci --ignore-scripts`) keep the network. Every later step that runs
   third-party code uses `RUN --network=none`.
-- **`go.sum`.** Keep the default `GOSUMDB`. With a complete `go.sum` the checksum database is not
-  contacted, so `sum.golang.org` need not be declared. With a missing entry and the database
-  unreachable, the build fails.
+- **`go.sum`.** Keep the default `GOSUMDB`. When a complete `go.sum` covers every download, the
+  checksum database is not contacted, so `sum.golang.org` need not be declared. With a missing
+  entry and the database unreachable, the build fails. **Exception:** a step that downloads modules
+  without a `go.sum` covering them (`go mod download <module>@<version>`, as `traefik-hardened`
+  does for its licence notices) is verified only by the database: declare `sum.golang.org`.
 
 Observed in `unpackerr-hardened` PR #1: run 50935100309 built both architectures with
 `storage.googleapis.com` refused (that run's `scan` failed for unrelated findings); run

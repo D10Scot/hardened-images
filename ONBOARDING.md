@@ -44,9 +44,11 @@ central and fixed, so such a base fails there until the central list is extended
 Go modules (STANDARD 9.2): set `GOPROXY="https://proxy.golang.org|direct"` in the build stage (a **pipe**, not a comma),
 and do not declare `storage.googleapis.com`. A redirected module then comes from its source; on a vanity host such as
 `google.golang.org` that host must be declared too. Keep the network for the dependency downloads only, and run every
-later step that runs third-party code with `RUN --network=none`. Keep the default `GOSUMDB`: with a complete `go.sum`
-the checksum database is not contacted (do not declare `sum.golang.org`), and a missing entry with the database
-unreachable fails the build.
+later step that runs third-party code with `RUN --network=none`. Keep the default `GOSUMDB`: when a complete `go.sum`
+covers every download, the checksum database is not contacted (do not declare `sum.golang.org`), and a missing entry with
+the database unreachable fails the build. A step that downloads modules **without** a `go.sum` covering them (for
+example `go mod download <module>@<version>` for licence notices, as `traefik-hardened` does) does need
+`sum.golang.org` declared, so the download is verified.
 
 ## Step 2 Repository, settings, secrets (owner)
 
@@ -142,11 +144,15 @@ block prints `STOP`, wait for the owner to cut a newer release (on 2026-12-22 th
 W=<your workspace dir>
 A=<app>
 T=$(gh release view --repo D10Scot/hardened-images --json tagName --jq .tagName)
-git -c advice.detachedHead=false clone --quiet --branch "$T" https://github.com/D10Scot/hardened-images "$W/_central-$A"
-case $(gh api repos/D10Scot/hardened-images/compare/c21a6a6950e171b5355f66f1fd0fc7088f372820...$(git -C "$W/_central-$A" rev-parse HEAD) --jq .status) in
-  ahead|identical) echo "OK: $T" ;;
-  *) echo "STOP: $T does not contain PR #39" ;;
-esac
+if git clone --quiet https://github.com/D10Scot/hardened-images "$W/_central-$A" \
+  && git -C "$W/_central-$A" -c advice.detachedHead=false checkout --quiet "$T"; then
+  case $(gh api repos/D10Scot/hardened-images/compare/c21a6a6950e171b5355f66f1fd0fc7088f372820...$(git -C "$W/_central-$A" rev-parse HEAD) --jq .status) in
+    ahead|identical) echo "OK: $T" ;;
+    *) echo "STOP: $T does not contain PR #39" ;;
+  esac
+else
+  echo "STOP: clone or checkout failed, nothing was checked. If $W/_central-$A exists from an earlier run, remove it and rerun."
+fi
 ```
 
 Expected: `OK: <tag>`. Then, in the same workspace:

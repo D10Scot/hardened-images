@@ -238,10 +238,12 @@ class RenovateWorkflow(unittest.TestCase):
         self.assertEqual(m.group(1), IMAGE_RE.search(self.ci_text).group(1))
         self.assertRegex(m.group(1), r"^ghcr\.io/renovatebot/renovate:\d+@sha256:[0-9a-f]{64}$")
 
-    def test_monday_window_is_inside_the_presets_before_6am(self):
-        hours = self.doc[True]["schedule"][0]["cron"].split()[1]
-        lo, hi = hours.split("-")
-        self.assertTrue(0 <= int(lo) <= int(hi) <= 5, "the Monday runs must fall before 06:00 UTC (renovate.json schedule: before 6am on monday)")
+    def test_monday_runs_fall_on_the_presets_monday(self):
+        # The window is all of Monday UTC because GitHub starts scheduled runs hours late (STANDARD 10.6).
+        for name in ("renovate.json", "renovate/image.json"):
+            cfg = json.loads((ROOT / name).read_text())
+            self.assertEqual((cfg["schedule"], cfg["timezone"]), (["* * * * 1"], "UTC"), name)
+        self.assertEqual(self.doc[True]["schedule"][0]["cron"].split()[4], "1", "the first cron must run on Monday")
 
     # ---- mutations
     def test_mutation_extra_trigger(self):

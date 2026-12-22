@@ -7,7 +7,9 @@
     "helpers:pinGitHubActionDigestsToSemver",
     ":dependencyDashboard"
   ],
-  "schedule": ["before 6am on monday"],
+  "enabledManagers": ["dockerfile", "github-actions", "renovate-config", "custom.regex"],
+  "timezone": "UTC",
+  "schedule": ["* * * * 1"],
   "minimumReleaseAge": "7 days",
   "minimumReleaseAgeBehaviour": "timestamp-required",
   "internalChecksFilter": "strict",
@@ -30,6 +32,15 @@
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)( versioning=(?<versioning>\\S+))?( extractVersion=(?<extractVersion>\\S+))?\\s+ARG APP_VERSION=(?<currentValue>\\S+)(\\s+ARG APP_COMMIT=(?<currentDigest>[0-9a-f]{40}))?"
       ],
       "depTypeTemplate": "app"
+    },
+    {
+      "customType": "regex",
+      "description": "Annotated extra source component pinned next to the app: version, optionally with its commit (STANDARD 10.2)",
+      "managerFilePatterns": ["/(^|/)Dockerfile$/"],
+      "matchStrings": [
+        "# renovate: component datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)( versioning=(?<versioning>\\S+))?( extractVersion=(?<extractVersion>\\S+))?\\s+ARG [A-Z0-9_]+_VERSION=(?<currentValue>\\S+)(\\s+ARG [A-Z0-9_]+_COMMIT=(?<currentDigest>[0-9a-f]{40}))?"
+      ],
+      "depTypeTemplate": "component"
     }
   ],
   "packageRules": [
@@ -59,6 +70,18 @@
       "description": "App minor and major bumps wait for review",
       "matchDepTypes": ["app"],
       "matchUpdateTypes": ["minor", "major"],
+      "automerge": false,
+      "addLabels": ["needs-review"]
+    },
+    {
+      "description": "Extra source components never automerge",
+      "matchDepTypes": ["component"],
+      "automerge": false,
+      "addLabels": ["needs-review"]
+    },
+    {
+      "description": "The preset tag in renovate.json is reviewed, in the same PR as the central SHA",
+      "matchManagers": ["renovate-config"],
       "automerge": false,
       "addLabels": ["needs-review"]
     },

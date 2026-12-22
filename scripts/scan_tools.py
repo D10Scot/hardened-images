@@ -381,8 +381,9 @@ def classifier(doc: object, root: Path | None, not_installed: set[str]):
 
 
 def _cmd_text(s: str) -> str:
-    """One log line: report and lockfile text cannot start a workflow command of its own."""
-    return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    """One log line: report and lockfile text cannot start a workflow command of its own. The runner reads `::` only at
+    the start of a line, but the older `##[` form anywhere in it."""
+    return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace("##[", "## [")
 
 
 def _md_text(s: str) -> str:

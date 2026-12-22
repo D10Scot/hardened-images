@@ -45,6 +45,12 @@ def _name_at(key: str) -> tuple[str, str]:
     return key[:i], key[i + 1 :]
 
 
+def _folder_name(path: str) -> str:
+    """The name npm gives a folder: its last segment, with the scope directory above it if there is one."""
+    parts = path.split("/")
+    return "/".join(parts[-2:]) if len(parts) > 1 and parts[-2].startswith("@") else parts[-1]
+
+
 def _npm(path: Path, root: Path, rel: str):
     d = json.loads(path.read_text())
     if d.get("lockfileVersion") not in (2, 3):
@@ -55,7 +61,8 @@ def _npm(path: Path, root: Path, rel: str):
             continue
         if "version" not in e:
             continue
-        pkg = (e.get("name") or key.split("node_modules/")[-1], e["version"])
+        # npm writes `name` only when it differs from the folder: `node_modules/<name>`, or a `file:`/workspace directory
+        pkg = (e.get("name") or (key.split("node_modules/")[-1] if "node_modules/" in key else _folder_name(key)), e["version"])
         seen.add(pkg)
         if e.get("dev") is not True:  # devOptional and optional are production
             prod.add(pkg)
@@ -74,11 +81,25 @@ def _yaml(text: str) -> object:
     return yaml.load(text, Loader=_LOADER)  # noqa: S506 (a safe loader)
 
 
+_PLAIN_VERSION = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+
+
 def _pnpm(path: Path, root: Path, rel: str):
     d = _yaml(path.read_text())
     if not str(d.get("lockfileVersion")).startswith("9."):
         raise Unclassifiable("unsupported pnpm lockfileVersion")
     importers, snapshots = d["importers"], d["snapshots"]
+    packages = d.get("packages") or {}
+
+    def identity(key: str) -> tuple[str, str]:
+        base = key.split("(", 1)[0]  # peer suffix dropped
+        name, version = _name_at(base)
+        real = (packages.get(base) or {}).get("version")  # a URL or git key has its version only here
+        if real is None:
+            if not _PLAIN_VERSION.fullmatch(version):
+                raise Unclassifiable("a package version cannot be determined")
+            real = version
+        return name, str(real)
 
     def lookup(name: str, version: str, base: str) -> str | None:
         if version.startswith(("link:", "workspace:")):
@@ -104,8 +125,7 @@ def _pnpm(path: Path, root: Path, rel: str):
         reached.add(key)
         for field in ("dependencies", "optionalDependencies"):
             queue += [lookup(name, version, ".") for name, version in (snapshots[key].get(field) or {}).items()]
-    identity = lambda keys: {_name_at(k.split("(", 1)[0]) for k in keys}  # noqa: E731 (peer suffix dropped)
-    return identity(reached), identity(snapshots)
+    return {identity(k) for k in reached}, {identity(k) for k in snapshots}
 
 
 _YARN_KEY = re.compile(r'\s*("(?:[^"\\]|\\.)*"|[^",\s][^,]*?)\s*(?:,|$)')
@@ -152,8 +172,7 @@ def _resolutions(pkg: dict) -> dict[str, set[str]]:
     """name -> every version some `resolutions` entry forces for it (`**/name`, `parent/name`: the trailing name)."""
     out: dict[str, set[str]] = {}
     for key, target in (pkg.get("resolutions") or {}).items():
-        parts = key.split("/")
-        name = "/".join(parts[-2:]) if len(parts) > 1 and parts[-2].startswith("@") else parts[-1]
+        name = _folder_name(key)
         if not name or "*" in name or "@" in name[1:] or not isinstance(target, str):
             raise Unclassifiable("unreadable resolutions entry")
         out.setdefault(name, set()).add(target)
@@ -174,12 +193,16 @@ def _yarn(path: Path, root: Path, rel: str):
             raise Unclassifiable("a dependency does not resolve")
         return keys
 
-    def identity(key: str) -> tuple[str, str]:
+    def request(key: str) -> tuple[str, str]:
+        """(real package name, range) asked for by `name@range`, looking through an `npm:` alias."""
         name, rng = _name_at(key)
         if rng.startswith("npm:"):
             target = rng[4:]
-            name = _name_at(target)[0] if "@" in target[1:] else target
-        return name, entries[key]["version"]
+            return _name_at(target) if "@" in target[1:] else (target, "")
+        return name, rng
+
+    def identity(key: str) -> tuple[str, str]:
+        return request(key)[0], entries[key]["version"]
 
     queue = [k for field in ("dependencies", "optionalDependencies") for name, rng in (pkg.get(field) or {}).items() for k in lookup(name, rng)]
     reached: set[str] = set()
@@ -189,7 +212,11 @@ def _yarn(path: Path, root: Path, rel: str):
             continue
         reached.add(key)
         queue += [k for name, rng in entries[key]["deps"] for k in lookup(name, rng)]
-    return {identity(k) for k in reached}, {identity(k) for k in entries}
+    seen = {identity(k) for k in entries}
+    # A URL, git or file range (a registry range has no `:` or `/`) records only the name it was asked for, not the
+    # package's own: a production one may be any package of its version, so every such package counts as production.
+    unnamed = {entries[k]["version"] for k in reached if set(":/") & set(request(k)[1])}
+    return {identity(k) for k in reached} | {p for p in seen if p[1] in unnamed}, seen
 
 
 _PARSERS = {"package-lock.json": _npm, "npm-shrinkwrap.json": _npm, "pnpm-lock.yaml": _pnpm, "yarn.lock": _yarn}

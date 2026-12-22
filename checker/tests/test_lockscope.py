@@ -64,6 +64,13 @@ class Npm(unittest.TestCase):
         }, version=2)
         self.assertEqual(dev_only({"package-lock.json": lock}, "package-lock.json"), {("a", "2.0.0"), ("@s/b", "1.0.0"), ("real", "3.0.0")})
 
+    def test_a_folder_entry_without_a_name_is_named_after_its_folder(self):
+        lock = npm_lock({
+            "vendor/a": {"version": "1.0.0"}, "node_modules/a": {"version": "1.0.0", "dev": True},
+            "../up/@s/b": {"version": "1.0.0"}, "node_modules/@s/b": {"version": "1.0.0", "dev": True},
+        })
+        self.assertEqual(dev_only({"package-lock.json": lock}, "package-lock.json"), set())
+
     def test_old_or_odd_lockfiles_are_unclassifiable(self):
         for lock in ({"lockfileVersion": 1, "dependencies": {}}, {"lockfileVersion": 3}, {"lockfileVersion": 3, "packages": []},
                      npm_lock({"node_modules/a": "x"}), npm_lock({}, version=4), npm_lock({}, version=1), [], "{not json"):
@@ -112,11 +119,25 @@ class Pnpm(unittest.TestCase):
                      "packages/x": {"dependencies": {"w": v("workspace:../w")}}}
         self.assertEqual(self.only(importers, {"a@1.0.0": {}}), set())
 
+    def test_a_url_or_git_key_takes_its_version_from_the_packages_section(self):
+        tar = "https://codeload.github.com/o/a/tar.gz/" + "a" * 40
+        git = "git+https://example.invalid/b.git#" + "b" * 40
+        text = yaml.safe_dump({
+            "lockfileVersion": "9.0",
+            "importers": {".": {"dependencies": {"a": v(tar), "b": v(git + "(peer@1.0.0)")}, "devDependencies": {"tool": v("1.0.0")}}},
+            "packages": {f"a@{tar}": {"version": "1.0.0"}, f"b@{git}": {"version": "2.0.0"}, "a@1.0.0": {}, "tool@1.0.0": {}},
+            "snapshots": {f"a@{tar}": {}, f"b@{git}(peer@1.0.0)": {}, "a@1.0.0": {}, "b@2.0.0": {}, "tool@1.0.0": {"dependencies": {"a": "1.0.0", "b": "2.0.0"}}},
+        })
+        self.assertEqual(dev_only({"pnpm-lock.yaml": text}, "pnpm-lock.yaml"), {("tool", "1.0.0")})
+
     def test_what_cannot_be_followed_is_unclassifiable(self):
         one = lambda dep: {".": {"dependencies": {"a": v(dep)}}}
         bad = {
             "link to a non-importer": pnpm_lock(one("link:../outside"), {}),
             "file: dependency": pnpm_lock(one("file:local"), {"a@file:local": {}}),
+            "link: edge inside a snapshot": pnpm_lock(one("1.0.0"), {"a@1.0.0": {"dependencies": {"b": "link:../outside"}}}),
+            "file: edge inside a snapshot": pnpm_lock(one("1.0.0"), {"a@1.0.0": {"optionalDependencies": {"b": "file:local"}}, "b@file:local": {}}),
+            "URL version with no packages entry": pnpm_lock(one("https://example.invalid/a.tgz"), {"a@https://example.invalid/a.tgz": {}}),
             "unresolved edge": pnpm_lock(one("1.0.0"), {}),
             "unresolved transitive edge": pnpm_lock(one("1.0.0"), {"a@1.0.0": {"dependencies": {"b": "1.0.0"}}}),
             "old lockfile version": pnpm_lock(one("1.0.0"), {"a@1.0.0": {}}, version="6.0"),
@@ -179,6 +200,21 @@ class Yarn(unittest.TestCase):
         pkg = {"dependencies": {"app": "1"}, "devDependencies": {"dev": "1"}, "resolutions": {"app/which": "1.3.1", "**/@s/g": "3.0.0"}}
         self.assertEqual(self.only(pkg, ok), {("dev", "1.0.0")})
 
+    def test_a_url_git_or_file_range_may_be_any_package_of_its_version(self):
+        for rng in ("https://example.invalid/real-1.0.0.tgz", "git+ssh://git@example.invalid/o/real.git", "github:o/real#1.0.0",
+                    "o/real", "file:./vendor/real", "./vendor/real.tgz", "npm:other@https://example.invalid/r.tgz"):
+            lock = yarn_lock((f'"al@{rng}"', "1.0.0"), ("tool@1", "3.0.0", {"real": "1", "apart": "1"}), ("real@1", "1.0.0"), ("apart@1", "2.0.0"))
+            files = {"dependencies": {"al": rng}, "devDependencies": {"tool": "1"}}
+            self.assertEqual(self.only(files, lock), {("tool", "3.0.0"), ("apart", "2.0.0")}, rng)
+        url = "https://example.invalid/real.tgz"
+        lock = yarn_lock(("app@1", "4.0.0", {"al": "^1"}), (f'"al@{url}"', "1.0.0"), ("tool@1", "3.0.0", {"real": "1"}), ("real@1", "1.0.0"))
+        pkg = {"dependencies": {"app": "1"}, "devDependencies": {"tool": "1"}, "resolutions": {"app/al": url}}
+        self.assertEqual(self.only(pkg, lock), {("tool", "3.0.0")}, "a resolution to a URL, reached from a transitive edge")
+        # only production edges do this: a dev dependency from a URL waives nothing extra and blocks nothing extra
+        lock = yarn_lock((f'"al@{url}"', "1.0.0"), ("real@1", "1.0.0"), ('"x@npm:@s/x@^2"', "2.0.0"), ("y@latest", "1.0.0"))
+        self.assertEqual(self.only({"dependencies": {"x": "npm:@s/x@^2"}, "devDependencies": {"al": url, "real": "1", "y": "latest"}}, lock),
+                         {("al", "1.0.0"), ("real", "1.0.0"), ("y", "1.0.0")})
+
     def test_what_cannot_be_classified_fails_closed(self):
         lock = yarn_lock(("a@1", "1.0.0"))
         good = {"dependencies": {"a": "1"}}
@@ -192,6 +228,7 @@ class Yarn(unittest.TestCase):
             "resolution key with a range": {"yarn.lock": lock, "package.json": {**good, "resolutions": {"a@^1": "1"}}},
             "berry": {"yarn.lock": '__metadata:\n  version: 8\n"a@npm:1":\n  version: 1.0.0\n', "package.json": good},
             "unknown syntax": {"yarn.lock": lock + "<<<<<<< HEAD\n", "package.json": good},
+            "repeated key": {"yarn.lock": yarn_lock(("a@1", "1.0.0"), ("a@1", "2.0.0")), "package.json": good},
             "no v1 header": {"yarn.lock": lock.replace("# yarn lockfile v1", ""), "package.json": good},
             "entry without version": {"yarn.lock": HEAD + "a@1:\n  resolved \"x\"\n", "package.json": good},
         }
@@ -412,6 +449,26 @@ class Gate(unittest.TestCase):
         self.assertIn("p%0D%0A::error::forged %250A", r.stdout)
         for bad in ("<b>", "`x`", "@someone", "\n::error::"):
             self.assertNotIn(bad, r.summary)
+
+    def test_blocking_and_config_lines_are_escaped_too(self):
+        evil = "p\r\n::error::forged ##[error]x ###[y] %0A"
+        lock = npm_lock({f"node_modules/{evil}": {"version": "1.0.0"}})
+        r = self.run_gate(report(**{"package-lock.json": [pkg(evil)]}), {"package-lock.json": lock})
+        errors = [l for l in r.stdout.splitlines() if l.startswith("::error::")]
+        self.assertEqual((r.returncode, len(errors)), (1, 1), r.stdout)
+        self.assertIn("p%0D%0A::error::forged ## [error]x ### [y] %250A", errors[0])
+        self.assertNotIn("##[", r.stdout)
+        r = self.run_gate(report(), decl=[{"path": "##[error]%0A/package-lock.json", "reason": "r"}])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("{'path': '## [error]%250A/package-lock.json'", r.stdout)  # `[` makes the path invalid
+        self.assertNotIn("##[", r.stdout)
+
+    def test_fallback_summary_and_plain_lines_never_carry_a_legacy_command(self):
+        lock = npm_lock({"node_modules/##[warning]d": {"version": "1.0.0", "dev": True}})
+        r = self.run_gate(report(**{"package-lock.json": [pkg("##[warning]d")], "##[x]/package-lock.json": [pkg("a")]}), {"package-lock.json": lock})
+        self.assertNotIn("##[", r.stdout)
+        self.assertIn("## [warning]d@1.0.0", r.stdout)
+        self.assertIn("## [x]/package-lock.json: cannot tell", r.stdout)
 
 
 if __name__ == "__main__":

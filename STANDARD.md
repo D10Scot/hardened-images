@@ -338,7 +338,9 @@ Neither workflow ever holds `id-token` or `packages: write`.
 - **Only what the image installs blocks** (decided 2026-12-22). Two classes of a
   fixable HIGH+ (or unrated) finding are warned instead: one annotation per
   lockfile and class with the package list, one log line per finding, and the job
-  summary. No advisory is looked up for them.
+  summary. No advisory is looked up for them. Two things come first: an
+  unparseable severity still blocks, even in these classes, and a finding named by
+  an unexpired ignore entry (7.1) is counted as ignored, not as either class.
   - **dev-only:** every occurrence of that name and version in the lockfile is a
     development dependency. The gate computes this from the lockfile, never from
     the scanner's `dependency_groups`:
@@ -347,7 +349,9 @@ Neither workflow ever holds `id-token` or `packages: write`.
     - `pnpm-lock.yaml` 9.x: not reachable from any importer's `dependencies` or
       `optionalDependencies`.
     - `yarn.lock` v1: not reachable from the `dependencies` and
-      `optionalDependencies` of the `package.json` beside it.
+      `optionalDependencies` of the `package.json` beside it. A production URL, git
+      or `file:` dependency is recorded under the name it was asked for, so every
+      package of its version counts as production.
     - Every other format has no dev notion: all production.
   - **not installed:** the lockfile is declared in `hardening.yaml`
     `scan.not_installed` (9.2) because no Dockerfile stage installs from it. A

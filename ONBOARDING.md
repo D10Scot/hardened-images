@@ -167,6 +167,10 @@ git clone https://github.com/D10Scot/${A}-hardened "$W/${A}-hardened"
 ```
 
 1. Fill `hardening.yaml` (STANDARD 9.2): replace every `<FILL: ...>` marker.
+   In mode S, the scan blocks on fixable HIGH+ findings in the production dependencies of every upstream lockfile
+   (STANDARD 6.2). If upstream has lockfiles that no Dockerfile stage installs from (a documentation site, a developer
+   tool), declare each under `scan.not_installed` with a reason; if the image replaces one with its own lockfile, add
+   `replaced_by`. Do not declare a lockfile that a build stage installs, even if only a bundle of it is shipped.
 2. Write the `Dockerfile` following `fixture/Dockerfile` (STANDARD 6 and 9.1, licence notices, the exact annotation
    and `ARG` form). Base pins come from `scripts/pin.sh image dhi.io/<name>:<tag>`. `APP_COMMIT` comes from
    `git ls-remote https://github.com/<o>/<r> "refs/tags/<V>^{}" "refs/tags/<V>"` (use the peeled `^{}` line if present).

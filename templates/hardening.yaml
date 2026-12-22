@@ -21,3 +21,8 @@ egress:
     - {host: "<FILL: dependency host>", reason: "<FILL: why>"}
 build_bases: []
 exceptions: []
+# Optional (mode S, STANDARD 6.2 and 9.2): upstream lockfiles that no Dockerfile stage installs from. Their findings are warned, not blocked.
+# scan:
+#   not_installed:
+#     - {path: docs-site/pnpm-lock.yaml, reason: "documentation site, never built into the image"}
+#     - {path: package-lock.json, replaced_by: lock/package-lock.json, reason: "overlay"}

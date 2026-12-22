@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import posixpath
 import re
 from dataclasses import dataclass, field
 
@@ -20,6 +21,42 @@ EGRESS_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2
 
 def valid_egress_host(host: object) -> bool:
     return isinstance(host, str) and len(host) <= 253 and EGRESS_HOST_RE.fullmatch(host) is not None
+
+
+def _lockfile_path(path: object) -> bool:
+    return (isinstance(path, str) and path not in ("", ".") and path.isprintable() and not set(path) & set("*?[]{}\\")
+            and not path.startswith("/") and posixpath.normpath(path) == path and ".." not in path.split("/"))
+
+
+def scan_problems(h: dict) -> list[str]:
+    """Schema of hardening.yaml `scan` (STANDARD 9.2), shared by checker C07 and the OSV gate."""
+    if "scan" not in h:
+        return []
+    scan = h["scan"]
+    if not isinstance(scan, dict) or set(scan) - {"not_installed"}:
+        return ["scan must be a mapping whose only key is not_installed"]
+    if "not_installed" not in scan:
+        return []
+    if h.get("mode") != "S":
+        return ["scan.not_installed is only allowed in mode S"]
+    if not isinstance(scan["not_installed"], list):
+        return ["scan.not_installed must be a list"]
+    out, seen = [], set()
+    for e in scan["not_installed"]:
+        if not (isinstance(e, dict) and {"path", "reason"} <= set(e) <= {"path", "reason", "replaced_by"}
+                and isinstance(e["reason"], str) and e["reason"].strip()):
+            out.append(f"scan.not_installed entry needs path and reason, optionally replaced_by, and nothing else: {e!r:.200}")
+            continue
+        paths = [e["path"]] + ([e["replaced_by"]] if "replaced_by" in e else [])
+        if not all(_lockfile_path(p) for p in paths):
+            out.append(f"scan.not_installed path and replaced_by must each be a normalised relative path without `..` or glob characters: {e!r:.200}")
+        elif len({posixpath.basename(p) for p in paths}) != 1:
+            out.append(f"scan.not_installed replaced_by must have the same file name as path: {e!r:.200}")
+        elif e["path"] in seen:
+            out.append(f"scan.not_installed lists {e['path']!r:.200} twice")
+        else:
+            seen.add(e["path"])
+    return out
 
 
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")

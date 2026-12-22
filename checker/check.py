@@ -481,6 +481,8 @@ class Checker:
                 self.add("C07", f, 1, f"build_bases entry needs image and verify cosign-keyless|gh-attestation|none: {b}")
             elif b["verify"] == "none" and not b.get("reason"):
                 self.add("C07", f, 1, f"build_bases {b['image']}: verify none requires a reason")
+        for why in hlib.scan_problems(h):
+            self.add("C07", f, 1, why)
         for e in h.get("exceptions") or []:
             if not (isinstance(e, dict) and e.get("rule") and e.get("reason") and e.get("expires")):
                 self.add("C07", f, 1, f"exception needs rule, reason and expires: {e}")

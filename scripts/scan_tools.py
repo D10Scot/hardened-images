@@ -5,16 +5,20 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import html
 import json
+import os
 import re
 import shlex
 import sys
 import tarfile
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checker"))
 import hlib  # noqa: E402
 import ignorefiles  # noqa: E402
+import lockscope  # noqa: E402
 import yaml  # noqa: E402
 
 
@@ -251,24 +255,30 @@ def ghsa_severity(ghsa_id: str) -> str:
     return sev
 
 
-def osv_gate(doc: dict, ignores: list[dict], lookup=ghsa_severity) -> tuple[list[str], list[str], dict]:
+def osv_gate(doc: dict, ignores: list[dict], lookup=ghsa_severity, *, classify=None, demoted: list | None = None) -> tuple[list[str], list[str], dict]:
     """The section 7 gate applied to `osv-scanner --format json`: a finding with CVSS >= 7.0 and a fixed version fails unless
     an unexpired ignore entry (`.trivyignore.yaml`, the one record of reason and expiry) names one of its ids.
     A fixable group OSV has no score for is rated through its GHSA alias (`lookup`, injectable); a failed lookup fails closed,
-    and a group with no GHSA alias is warned. Returns (blocking, warnings, counts)."""
+    and a group with no GHSA alias is warned. Returns (blocking, warnings, counts).
+    `classify(source path, name, version)` may name a class ("dev_only", "not_installed"): such a fixable HIGH+ or unrated
+    group is appended to `demoted` as (source path, class, rated, name@version, line) instead of blocking or being rated."""
+    demoted = [] if demoted is None else demoted
     results = doc.get("results") if isinstance(doc, dict) else None
     if not isinstance(results, list):
         return ["osv-scanner output has no `results` list; cannot tell what was scanned, failing closed"], [], {}
     blocking: list[str] = []
     warnings: list[str] = []
-    counts = {"vulnerable_packages": 0, "groups": 0, "gated": 0, "ignored": 0, "unfixed": 0, "unrated_fixable": 0}
+    counts = {"vulnerable_packages": 0, "groups": 0, "gated": 0, "ignored": 0, "unfixed": 0, "unrated_fixable": 0, "dev_only": 0, "not_installed": 0}
     for res in results:
         src = (res.get("source") or {}).get("path", "?")
         for pkg in res.get("packages") or []:
+            if not pkg.get("groups"):
+                continue  # `--all-packages` also lists clean packages
             counts["vulnerable_packages"] += 1
             info = pkg.get("package") or {}
             name, ver = info.get("name", "?"), info.get("version", "?")
             purl = str(info.get("purl", "")).split("@", 1)[0]
+            cls = classify(src, name, ver) if classify else None
             vulns = {v.get("id"): v for v in pkg.get("vulnerabilities") or []}
             for g in pkg.get("groups") or []:
                 counts["groups"] += 1
@@ -276,11 +286,18 @@ def osv_gate(doc: dict, ignores: list[dict], lookup=ghsa_severity) -> tuple[list
                 fixed = sorted({f for i in g.get("ids") or [] for f in _fixed_versions(vulns.get(i, {}), name)})
                 ms = str(g.get("max_severity") or "").strip()
                 label = f"{'/'.join(g.get('ids') or ['?'])} in {name}@{ver} ({src})"
+                ignored = any(e.get("id") in ids and (not e.get("purls") or purl in e["purls"]) for e in ignores)
                 ghsa_high = False
                 if not ms:
                     if not fixed:
                         continue
                     counts["unrated_fixable"] += 1
+                    if cls:
+                        if ignored:
+                            counts["ignored"] += 1
+                        else:
+                            demoted.append((src, cls, False, f"{name}@{ver}", f"{label}: no severity in OSV, fixed in {', '.join(fixed)}"))
+                        continue
                     ghsa = sorted(i for i in ids if i.startswith("GHSA-"))
                     if not ghsa:
                         warnings.append(f"{label}: no severity in OSV and no GHSA alias to rate it, fixed in {', '.join(fixed)}; not gated")
@@ -312,12 +329,103 @@ def osv_gate(doc: dict, ignores: list[dict], lookup=ghsa_severity) -> tuple[list
                     counts["unfixed"] += 1
                     warnings.append(f"{label}: severity {sev}, no fixed version; reported, not gated")
                     continue
-                if any(e.get("id") in ids and (not e.get("purls") or purl in e["purls"]) for e in ignores):
+                if ignored:
                     counts["ignored"] += 1
+                    continue
+                if cls:
+                    counts[cls] += 1
+                    demoted.append((src, cls, True, f"{name}@{ver}", f"{label}: severity {sev}, fixed in {', '.join(fixed)}"))
                     continue
                 counts["gated"] += 1
                 blocking.append(f"{label}: severity {sev}, fixed in {', '.join(fixed)}; fix it or add a reviewed, expiring entry to .trivyignore.yaml (and .grype.yaml)")
     return blocking, warnings, counts
+
+
+def classifier(doc: object, root: Path | None, not_installed: set[str]):
+    """(classify function for osv_gate, one warning per lockfile that could not be classified)."""
+    classes: dict[str, set | None] = {}  # source path -> dev-only (name, version), or None for the whole lockfile not installed
+    fallbacks: list[str] = []
+    results = doc.get("results") if isinstance(doc, dict) else None
+    for res in results if isinstance(results, list) else []:
+        src = (res.get("source") or {}).get("path", "?")
+        packages = res.get("packages") or []
+        if not any(p.get("groups") for p in packages):
+            continue
+        rel = src.removeprefix("/src/")
+        if rel != src and rel in not_installed:
+            classes[src] = None
+            continue
+        if root is None:
+            continue
+        try:
+            found = lockscope.classify(root, rel)
+            if found is None:
+                continue
+            prod, seen = found
+            reported = {((p.get("package") or {}).get("name"), (p.get("package") or {}).get("version")) for p in packages}
+            if reported - seen:
+                raise lockscope.Unclassifiable("a reported package is not in the parsed lockfile")
+            classes[src] = reported - prod
+        except Exception as e:  # YAMLError, RecursionError, shape errors: all keep the findings blocking
+            why = e.reason if isinstance(e, lockscope.Unclassifiable) else type(e).__name__  # never parser text
+            fallbacks.append(f"{src}: cannot tell dev-only from production ({why}); every finding in it counts as production")
+
+    def classify(src: str, name: str, ver: str) -> str | None:
+        if src not in classes:
+            return None
+        if classes[src] is None:
+            return "not_installed"
+        return "dev_only" if (name, ver) in classes[src] else None
+
+    return classify, fallbacks
+
+
+def _cmd_text(s: str) -> str:
+    """One log line: report and lockfile text cannot start a workflow command of its own."""
+    return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _md_text(s: str) -> str:
+    s = html.escape(" ".join(s.splitlines()), quote=False)
+    for c in "`|@[]":
+        s = s.replace(c, f"&#{ord(c)};")
+    return s
+
+
+def _summaries(demoted: list) -> list[str]:
+    """One line per lockfile and class: how many, and which packages."""
+    groups: dict[tuple[str, str], list] = {}
+    for src, cls, rated, pkg, _ in demoted:
+        groups.setdefault((src, cls), []).append((rated, pkg))
+    out = []
+    for (src, cls), found in groups.items():
+        rated = sum(r for r, _ in found)
+        pkgs = ", ".join(f"{p} x{n}" if n > 1 else p for p, n in sorted(Counter(p for _, p in found).items()))
+        unrated = f" and {len(found) - rated} unrated" if len(found) > rated else ""
+        out.append(f"{src}: {rated} {cls.replace('_', '-')} HIGH+ fixable{unrated} finding(s), not gated: {pkgs}")
+    return out
+
+
+def _scan_config(a) -> tuple[list[str], set[str]]:
+    """(reasons the gate must fail, upstream lockfile paths declared not installed) from hardening.yaml `scan`."""
+    if not a.hardening or not Path(a.hardening).exists():
+        return [], set()
+    try:
+        h = yaml.safe_load(Path(a.hardening).read_text()) or {}
+        if not isinstance(h, dict):
+            raise ValueError("not a mapping")
+    except Exception as e:
+        return [f"hardening.yaml is unreadable or not a mapping ({type(e).__name__})"], set()
+    problems = [f"hardening.yaml {p}" for p in hlib.scan_problems(h)]
+    entries = [] if problems else (h.get("scan") or {}).get("not_installed") or []
+    if a.scope != "upstream" or not entries:  # the image repo's own lockfiles are never "not installed"
+        return problems, set()
+    try:
+        report = json.loads(Path(a.context_report).read_text()) if a.context_report else None
+    except (OSError, ValueError):
+        report = None
+    backing = lockscope.declaration_problems(entries, Path(a.root or "."), Path(a.context) if a.context else None, report)
+    return [f"hardening.yaml scan.not_installed: {p}" for p in backing], {e["path"] for e in entries}
 
 
 def cmd_osvgate(a) -> int:
@@ -334,13 +442,25 @@ def cmd_osvgate(a) -> int:
             d = ignorefiles._date(e.get("expired_at"))
             if d is not None and d >= today and e.get("statement"):  # an expired or reasonless entry is not honoured
                 ignores.append(e)
-    blocking, warnings, counts = osv_gate(doc, ignores)
-    for w in warnings:
-        print(f"::warning::osvgate: {w}")
+    problems, not_installed = _scan_config(a)
+    classify, fallbacks = classifier(doc, Path(a.root) if a.root else None, not_installed)
+    demoted: list = []
+    blocking, warnings, counts = osv_gate(doc, ignores, classify=classify, demoted=demoted)
+    for p in problems:
+        print(_cmd_text(f"::error::osvgate: {p}"))
+    # GitHub shows only about 10 warning annotations per step: fallbacks first, then one per lockfile and class.
+    notable = fallbacks + _summaries(demoted)
+    for w in notable + warnings:
+        print(_cmd_text(f"::warning::osvgate: {w}"))
+    for _, cls, _, _, line in demoted:
+        print(_cmd_text(f"  not gated ({cls.replace('_', '-')}): {line}"))
+    if notable and os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(f"### OSV gate, {a.scope} lockfiles\n\n" + "".join(f"- {_md_text(n)}\n" for n in notable) + "\n")
     for b in blocking:
-        print(f"::error::osvgate: {b}")
+        print(_cmd_text(f"::error::osvgate: {b}"))
     print(f"osvgate: {a.report}: {counts}, {len(blocking)} blocking")
-    return 1 if blocking else 0
+    return 1 if blocking or problems else 0
 
 
 def main() -> int:
@@ -349,7 +469,11 @@ def main() -> int:
     p = sp.add_parser("digests"); p.add_argument("archive"); p.set_defaults(fn=cmd_digests)
     p = sp.add_parser("expiry"); p.add_argument("--trivy", default=".trivyignore.yaml"); p.add_argument("--grype", default=".grype.yaml"); p.add_argument("--today"); p.set_defaults(fn=cmd_expiry)
     p = sp.add_parser("upstream"); p.add_argument("dockerfile"); p.set_defaults(fn=cmd_upstream)
-    p = sp.add_parser("osvgate"); p.add_argument("report"); p.add_argument("--trivy", default=".trivyignore.yaml"); p.add_argument("--today"); p.set_defaults(fn=cmd_osvgate)
+    p = sp.add_parser("osvgate"); p.add_argument("report"); p.add_argument("--trivy", default=".trivyignore.yaml"); p.add_argument("--today")
+    p.add_argument("--scope", choices=("upstream", "context"), default="context")
+    for k in ("root", "hardening", "context", "context-report"):
+        p.add_argument("--" + k)
+    p.set_defaults(fn=cmd_osvgate)
     p = sp.add_parser("fscheck"); p.add_argument("archive"); p.add_argument("--hardening"); p.add_argument("--today"); p.set_defaults(fn=cmd_fscheck)
     p = sp.add_parser("buildcheck")
     for k in ("metadata", "archive", "platform", "bases", "syntax", "remote-adds", "final-diff-ids"):

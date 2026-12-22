@@ -452,20 +452,26 @@ jobs:
               --format json --no-call-analysis --all-vulns --no-ignore --config /osv-empty.toml "$@" -r /src > "$out"
           }
           fail=0
+          urc=0
           if [ "$MODE" = S ]; then
             # No --allow-no-lockfiles: an upstream with no lockfile found is a failure (STANDARD 6.2 commits one if upstream has none).
-            rc=0; osv upstream osv-upstream.json || rc=$?
-            if [ "$rc" -gt 1 ]; then
-              echo "::error::osv-scanner exited $rc on the upstream source (128 = no lockfile found)"; fail=1
+            osv upstream osv-upstream.json || urc=$?
+          fi
+          # Both scans run before either gate: a `scan.not_installed` entry with `replaced_by` is checked against the context
+          # report, and --all-packages makes that report list clean lockfiles too.
+          rc=0; osv "src/$CONTEXT" osv-context.json --allow-no-lockfiles --all-packages || rc=$?
+          gate=(--trivy "src/$CONTEXT/.trivyignore.yaml" --hardening "src/$CONTEXT/hardening.yaml" --context "src/$CONTEXT" --context-report osv-context.json)
+          if [ "$MODE" = S ]; then
+            if [ "$urc" -gt 1 ]; then
+              echo "::error::osv-scanner exited $urc on the upstream source (128 = no lockfile found)"; fail=1
             else
-              python -I central/scripts/scan_tools.py osvgate osv-upstream.json --trivy "src/$CONTEXT/.trivyignore.yaml" || fail=1
+              python -I central/scripts/scan_tools.py osvgate osv-upstream.json --scope upstream --root upstream "${gate[@]}" || fail=1
             fi
           fi
-          rc=0; osv "src/$CONTEXT" osv-context.json --allow-no-lockfiles || rc=$?
           if [ "$rc" -gt 1 ]; then
             echo "::error::osv-scanner exited $rc on the image repo's own lockfiles"; fail=1
           else
-            python -I central/scripts/scan_tools.py osvgate osv-context.json --trivy "src/$CONTEXT/.trivyignore.yaml" || fail=1
+            python -I central/scripts/scan_tools.py osvgate osv-context.json --scope context --root "src/$CONTEXT" "${gate[@]}" || fail=1
           fi
           exit "$fail"
       - name: Reporting pass, all severities, SARIF (non-gating)

@@ -335,6 +335,29 @@ Neither workflow ever holds `id-token` or `packages: write`.
   `api.osv.dev`): HIGH or CRITICAL fails, lower ratings and findings with no GHSA
   alias are warned, and a failed lookup fails the job. A Mode S upstream with no
   lockfile found fails the job.
+- **Only what the image installs blocks** (decided 2026-12-22). Two classes of a
+  fixable HIGH+ (or unrated) finding are warned instead: one annotation per
+  lockfile and class with the package list, one log line per finding, and the job
+  summary. No advisory is looked up for them.
+  - **dev-only:** every occurrence of that name and version in the lockfile is a
+    development dependency. The gate computes this from the lockfile, never from
+    the scanner's `dependency_groups`:
+    - `package-lock.json` / `npm-shrinkwrap.json` v2 or v3: the entry has
+      `dev: true` (`devOptional` and `optional` are production).
+    - `pnpm-lock.yaml` 9.x: not reachable from any importer's `dependencies` or
+      `optionalDependencies`.
+    - `yarn.lock` v1: not reachable from the `dependencies` and
+      `optionalDependencies` of the `package.json` beside it.
+    - Every other format has no dev notion: all production.
+  - **not installed:** the lockfile is declared in `hardening.yaml`
+    `scan.not_installed` (9.2) because no Dockerfile stage installs from it. A
+    lockfile that a build stage installs and ships only as a bundle is installed.
+    This applies to the upstream scan only, never to the image repo's own
+    lockfiles. It takes precedence over dev-only.
+- A lockfile the gate cannot classify (parse error, unsupported version, a
+  dependency that does not resolve, a reported package that is not in it, a
+  symlink, yarn workspaces, a pnpm `file:` or outside `link:` dependency) counts
+  wholly as production, and a warning says why.
 
 ### 6.3 DHI attestation gate (`verify-bases`)
 
@@ -573,7 +596,18 @@ egress:
     - {host: proxy.golang.org, reason: "go module download (go.sum verified)"}
 build_bases: []              # non-DHI build stages only (6.1)
 exceptions: []               # {rule: <checker id or 9.1 item>, reason: "...", expires: YYYY-MM-DD}
+scan:                        # optional; mode S only
+  not_installed:             # upstream lockfiles no Dockerfile stage installs from (6.2)
+    - {path: docs-site/pnpm-lock.yaml, reason: "documentation site, never built into the image"}
+    - {path: package-lock.json, replaced_by: lock/package-lock.json, reason: "overlay, KD-001"}
 ```
+
+`scan.not_installed`: `path` and `reason` are required; `replaced_by` is optional and no other key is
+allowed. `path` is relative to the upstream source root; `replaced_by` is the lockfile the image repo
+installs instead, relative to its context, with the same file name. Both are normalised relative paths
+without `..` or glob characters, and no `path` repeats. The scan gate fails on an invalid block, on a
+`path` that is not a file upstream (a stale entry), and on a `replaced_by` that is not a file in the
+context or was not scanned there. The claim itself is reviewed, not proven by the pipeline.
 
 **Go modules under egress `block`** (issue #38; documentation, no checker rule). `proxy.golang.org`
 redirects some module downloads to `storage.googleapis.com`. Do not declare that host: anyone can
@@ -1089,7 +1123,7 @@ check's response shape is sampled before the code is written (PLAN task C9).
 | C04 | `renovate.json` extends the preset at a tag and does not loosen it. It is an allowlist, so anything not named here is a finding. Top level: `$schema`, `extends` (exactly the preset at a release tag), `packageRules`. Inside a rule: `description`, `matchManagers`, `matchDatasources`, `matchPackageNames`, `matchDepNames`, `matchDepTypes`, `matchUpdateTypes`, `addLabels`, `automerge` (only `false`). `minimumReleaseAge` is not allowed: the preset already sets the waits, and Renovate's strict validator accepts values (`null`, or one it cannot parse) that it then applies as no wait. Every rule needs at least one `match*` key, and match and label values are lists of strings. A file that is not UTF-8 JSON with an object at its root is a finding. Duplicate keys, and any other Renovate config location (`renovate.jsonc`, `renovate.json5`, `.github/` or `.gitlab/renovate.json{,c,5}`, `.renovaterc{,.json,.jsonc,.json5}`, a `renovate` key in `package.json`), are findings. The fleet also reports a missing `renovate.json`. | off (also `fleet.yml`, weekly) |
 | C05 | The callers match the canonical templates (12.2): `permissions: {}` at top level, exact per-job permission sets, no `secrets: inherit`, no `paths`/`paths-ignore` on required workflows, `pr` and `main` guarded exactly as in the template, `pr` calling `build-image.yml` and `main` calling `publish-image.yml` at the **same** SHA. Lint compares with the templates of the central checkout it runs from; `fleet.yml` compares with `templates/` at the SHA the repo pins, which must be reachable from central `main`. | off (also `fleet.yml`, weekly) |
 | C06 | The final stage has no `RUN`, has a numeric `USER` equal to `hardening.yaml.user` whose UID is not 0 (compared as an integer, so `000:0` is root), its `EXPOSE` ports are ≥ 1024, and it copies licence notices into `/usr/share/doc/` (or `hardening.yaml` gives `notices_none_reason`). | off |
-| C07 | `hardening.yaml` matches the schema. Every `cap_add` and exception has a `reason`. `read_only: false` has a reason. Every `egress.build` host and every `build_bases` entry with `verify: none` has a reason. Exceptions have an unexpired `expires`. | off |
+| C07 | `hardening.yaml` matches the schema. Every `cap_add` and exception has a `reason`. `read_only: false` has a reason. Every `egress.build` host and every `build_bases` entry with `verify: none` has a reason. Exceptions have an unexpired `expires`. A `scan` block follows 9.2 (the scan gate runs the same validator). | off |
 | C08 | Every `ARG *_VERSION` has a `# renovate:` annotation on the line above. In Mode S, `APP_COMMIT` is present and 40 hex. There are no version-like literals in `RUN` `curl`/`git clone` URLs. | off |
 | C09 | Ignore files: every Trivy entry has `statement` and `expired_at`, is not expired, and expires at most 90 days after its last change (via `git log`). The Grype id set equals the Trivy id set, and every Grype rule has a `reason`. | off |
 | C10 | `docs/VERIFY.md` contains the generated identity block for this repo byte for byte. `docs/SLSA.md` says either "observed" with a digest and date, or "Designed for L3, not observed:". | off |

@@ -437,7 +437,8 @@ jobs:
         run: |
           set -euo pipefail
           # Same bytes the Dockerfile cloned: it fails unless `git rev-parse HEAD` equals APP_COMMIT.
-          out=$(python -I central/scripts/scan_tools.py upstream "src/$DOCKERFILE")
+          # The script prints its ::error:: lines on stdout, so a failure must print what was captured (issue #40).
+          out=$(python -I central/scripts/scan_tools.py upstream "src/$DOCKERFILE") || { rc=$?; printf '%s\n' "$out"; exit "$rc"; }
           repo=$(sed -n 's/^repo=//p' <<<"$out"); commit=$(sed -n 's/^commit=//p' <<<"$out")
           [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && "$commit" =~ ^[0-9a-f]{40}$ ]]
           mkdir upstream

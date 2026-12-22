@@ -937,6 +937,44 @@ class OsvGate(unittest.TestCase):
         self.assertEqual(self.upstream("# renovate: datasource=github-tags depName=a/b\nARG APP_VERSION=v1\nARG APP_COMMIT=abc\nFROM x\n").returncode, 1)
         self.assertEqual(self.upstream(f"# renovate: datasource=github-tags depName=a/b\n{body}").returncode, 0)
 
+    def run_upstream_step(self, fn, dockerfile_text):
+        """The workflow step's own shell, as the runner runs it (`bash -e`), with the real scan_tools.py and a fake git."""
+        step = next(s for s in self.scan_job(fn)["steps"] if s.get("name", "").startswith("Upstream source at the pinned commit"))
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "central").mkdir()
+            for sub in ("scripts", "checker"):  # scan_tools imports from checker/, as in the central checkout
+                shutil.copytree(ROOT / sub, d / "central" / sub, ignore=shutil.ignore_patterns("__pycache__", "tests"))
+            (d / "src").mkdir()
+            (d / "src/Dockerfile").write_text(dockerfile_text)
+            bin_ = d / "bin"
+            bin_.mkdir()
+            (bin_ / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+            (bin_ / "git").write_text('#!/bin/sh\necho "$*" >> "$HOME/git.log"\ncase "$*" in *rev-parse*) echo "$FAKE_HEAD";; esac\n')
+            for f in bin_.iterdir():
+                f.chmod(0o755)
+            env = {"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(d), "TMPDIR": str(d), "LANG": "C", "DOCKERFILE": "Dockerfile", "FAKE_HEAD": "7" * 40}
+            self.assertEqual(shutil.which("git", path=env["PATH"]), str(bin_ / "git"), "the fake git must be the one that resolves")
+            r = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=d, env=env, capture_output=True, text=True)
+            log = d / "git.log"
+            return r, log.read_text() if log.exists() else ""
+
+    def test_a_failing_upstream_step_shows_the_reason_in_the_log(self):
+        one = f"# renovate: datasource=github-tags depName=a/b\nARG APP_VERSION=v1\nARG APP_COMMIT={'7' * 40}\nFROM x\n"
+        two = one + "# renovate: datasource=github-tags depName=c/d\nARG WEB_VERSION=v2\n"
+        for fn in ("build-image.yml", "publish-image.yml"):
+            r, git = self.run_upstream_step(fn, two)
+            self.assertEqual(r.returncode, 1, (fn, r.stdout, r.stderr))
+            self.assertIn("::error::upstream: the Dockerfile must declare exactly one", r.stdout + r.stderr, f"{fn}: the step swallows the script's reason")
+            self.assertEqual(git, "", f"{fn}: nothing is fetched after a refusal")
+
+    def test_a_passing_upstream_step_still_fetches_the_pinned_commit(self):
+        one = f"# renovate: datasource=github-tags depName=a/b\nARG APP_VERSION=v1\nARG APP_COMMIT={'7' * 40}\nFROM x\n"
+        for fn in ("build-image.yml", "publish-image.yml"):
+            r, git = self.run_upstream_step(fn, one)
+            self.assertEqual(r.returncode, 0, (fn, r.stdout, r.stderr))
+            self.assertIn(f"fetch -q --depth 1 https://github.com/a/b.git {'7' * 40}", git, fn)
+
     def scan_job(self, fn):
         return yaml.safe_load((WF / fn).read_text())["jobs"]["scan"]
 

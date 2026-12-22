@@ -41,6 +41,13 @@ targets, for example GitHub release assets on `objects.githubusercontent.com` or
 be declared too. Current limitation: a non-DHI base also needs `verify-bases`' own allowlist to name its registry, which is
 central and fixed, so such a base fails there until the central list is extended. Ready now: forward-auth, unpackerr, and traefik if Mode S.
 
+Go modules (STANDARD 9.2): set `GOPROXY="https://proxy.golang.org|direct"` in the build stage (a **pipe**, not a comma),
+and do not declare `storage.googleapis.com`. A redirected module then comes from its source; on a vanity host such as
+`google.golang.org` that host must be declared too. Keep the network for the dependency downloads only, and run every
+later step that runs third-party code with `RUN --network=none`. Keep the default `GOSUMDB`: with a complete `go.sum`
+the checksum database is not contacted (do not declare `sum.golang.org`), and a missing entry with the database
+unreachable fails the build.
+
 ## Step 2 Repository, settings, secrets (owner)
 
 Readback (agent), expected output after each command:
@@ -126,20 +133,31 @@ The check names follow STANDARD 16 (`<caller job> / <called job>`) and were read
 
 ## Step 4 Fill the templates (agent)
 
-The tag is the pin every caller carries. Pending owner decision: the tag value and when it is created
-(`v0.1.0` is expected; no tag exists yet, so no repository can be onboarded until the owner creates one).
+The tag is the pin every caller carries. Use the **newest release**, resolved by the commands below, never a tag typed
+from memory. **Onboarding MUST NOT use a tag older than the first one that contains central PR #39** (merge commit
+`c21a6a6950e171b5355f66f1fd0fc7088f372820`): older presets do not track extra components and read every package manager. If the
+block prints `STOP`, wait for the owner to cut a newer release (on 2026-12-22 the newest, `v0.2.0`, is too old).
 
 ```bash
 W=<your workspace dir>
 A=<app>
-T=v0.1.0   # pending owner decision
-SHA=$(gh api repos/D10Scot/hardened-images/commits/$T --jq .sha)
-git clone https://github.com/D10Scot/hardened-images "$W/_central-$T"
-git -C "$W/_central-$T" checkout --quiet "$SHA"
-python3 -m venv "$W/_central-$T/.venv"
-"$W/_central-$T/.venv/bin/pip" install --quiet --require-hashes -r "$W/_central-$T/checker/requirements.txt"
+T=$(gh release view --repo D10Scot/hardened-images --json tagName --jq .tagName)
+git -c advice.detachedHead=false clone --quiet --branch "$T" https://github.com/D10Scot/hardened-images "$W/_central-$A"
+case $(gh api repos/D10Scot/hardened-images/compare/c21a6a6950e171b5355f66f1fd0fc7088f372820...$(git -C "$W/_central-$A" rev-parse HEAD) --jq .status) in
+  ahead|identical) echo "OK: $T" ;;
+  *) echo "STOP: $T does not contain PR #39" ;;
+esac
+```
+
+Expected: `OK: <tag>`. Then, in the same workspace:
+
+```bash
+W=<your workspace dir>
+A=<app>
+python3 -m venv "$W/_central-$A/.venv"
+"$W/_central-$A/.venv/bin/pip" install --quiet --require-hashes -r "$W/_central-$A/checker/requirements.txt"
 git clone https://github.com/D10Scot/${A}-hardened "$W/${A}-hardened"
-"$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/scripts/render.py" init --out "$W/${A}-hardened"
+"$W/_central-$A/.venv/bin/python" -I "$W/_central-$A/scripts/render.py" init --out "$W/${A}-hardened"
 ```
 
 1. Fill `hardening.yaml` (STANDARD 9.2): replace every `<FILL: ...>` marker.
@@ -152,9 +170,9 @@ git clone https://github.com/D10Scot/${A}-hardened "$W/${A}-hardened"
 ```bash
 A=<app>
 W=<your workspace dir>
-T=v0.1.0   # pending owner decision
-SHA=<commit sha of $T, resolved in the first block>
-"$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/scripts/render.py" repo --out "$W/${A}-hardened" --image ${A} --upstream <o>/<r> --sha $SHA --tag $T --licence <SPDX of the stub LICENSE> --mode-reason "<step 1 text>"
+T=$(git -C "$W/_central-$A" describe --tags --exact-match)
+SHA=$(git -C "$W/_central-$A" rev-parse HEAD)
+"$W/_central-$A/.venv/bin/python" -I "$W/_central-$A/scripts/render.py" repo --out "$W/${A}-hardened" --image ${A} --upstream <o>/<r> --sha $SHA --tag $T --licence <SPDX of the stub LICENSE> --mode-reason "<step 1 text>"
 ```
 
 Modes R and W also need `--upstream-assurance "<single line>"`. Existing files classed `seed` (README, SECURITY,
@@ -166,8 +184,7 @@ SLSA, known-defects, ignore files, LICENSE) are never overwritten unless `--forc
 ```bash
 A=<app>
 W=<your workspace dir>
-T=v0.1.0   # pending owner decision
-GH_TOKEN=$(gh auth token) "$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/checker/check.py" --repo "$W/${A}-hardened" --online
+GH_TOKEN=$(gh auth token) "$W/_central-$A/.venv/bin/python" -I "$W/_central-$A/checker/check.py" --repo "$W/${A}-hardened" --online
 ```
 
 Expected last line: `checker: 0 finding(s), 0 unverifiable`.
@@ -336,10 +353,14 @@ Expected after the next run (unobserved): one issue, and no `Action Required: Fi
 
 When Renovate bumps the central SHA, re-render the callers from the new SHA if the templates changed (C05), and
 re-render `docs/VERIFY.md` if the generated identity block changed: C10 compares it byte for byte at the pinned SHA, so
-the bump fails `lint` until then. With the new SHA checked out as in step 4:
+the bump fails `lint` until then. In the step 4 checkout, at the release the pull request bumps to:
 
 ```bash
-"$W/_central-$T/.venv/bin/python" -I "$W/_central-$T/scripts/render.py" verify --image "$A" > "$W/${A}-hardened/docs/VERIFY.md"
+A=<app>
+W=<your workspace dir>
+NEW=<the new release tag>
+git -C "$W/_central-$A" fetch --quiet --tags && git -C "$W/_central-$A" checkout --quiet "$NEW"
+"$W/_central-$A/.venv/bin/python" -I "$W/_central-$A/scripts/render.py" verify --image "$A" > "$W/${A}-hardened/docs/VERIFY.md"
 ```
 
 This replaces the whole file, so keep repository-specific instructions in another file. That is a

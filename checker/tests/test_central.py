@@ -1152,7 +1152,7 @@ class OsvGate(unittest.TestCase):
             self.assertIn("::error::upstream:", r.stdout, label)
 
     # ---- the run block, executed under the runner's `bash -e` with a stub docker
-    def run_gate_block(self, docker_script: str, mode="S", ignore_in_tree=False):
+    def run_gate_block(self, docker_script: str, mode="S", ignore_in_tree=False, hardening=None):
         job = yaml.safe_load((WF / "build-image.yml").read_text())["jobs"]["scan"]
         step = next(s for s in job["steps"] if s.get("name", "").startswith("OSV-Scanner gate"))
         env_image = yaml.safe_load((WF / "build-image.yml").read_text())["env"]["OSV_SCANNER_IMAGE"]
@@ -1166,6 +1166,8 @@ class OsvGate(unittest.TestCase):
             (d / "central").symlink_to(ROOT)
             (d / "src").mkdir()
             (d / "src/.trivyignore.yaml").write_text("vulnerabilities: []\n")
+            if hardening:
+                (d / "src/hardening.yaml").write_text(hardening)
             (d / "upstream").mkdir()
             (d / "tmp").mkdir()
             (d / "run.sh").write_text(step["run"])
@@ -1205,6 +1207,30 @@ class OsvGate(unittest.TestCase):
             self.assertNotIn("/upstream", m.group(1))
             self.assertNotIn("/src", m.group(1), "the config must come from outside the scanned trees")
         self.assertEqual(len(log.strip().splitlines()), 2)
+
+    def test_run_block_gives_the_gate_its_trees_scope_and_context_report(self):
+        recorder = 'echo "$@" >> "$DOCKER_LOG"\nfor a in "$@"; do case $a in *:/src:ro) d=${a%:/src:ro};; esac; done\necho \'{"results": []}\'\n'
+        r, log = self.run_gate_block(recorder)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        up, ctx = log.strip().splitlines()
+        self.assertNotIn("--all-packages", up)
+        self.assertIn("--all-packages", ctx, "without it a clean replacement lockfile is absent from the context report")
+        for fn in ("build-image.yml", "publish-image.yml"):
+            run = next(s for s in self.scan_job(fn)["steps"] if s.get("name", "").startswith("OSV-Scanner gate"))["run"]
+            lines = [l for l in run.splitlines() if "scan_tools.py osvgate" in l]
+            self.assertLess(run.index('osv "src/$CONTEXT" osv-context.json'), run.index("scan_tools.py osvgate"), f"{fn}: the upstream gate reads the context report")
+            for l, args in zip(lines, ('--scope upstream --root upstream', '--scope context --root "src/$CONTEXT"')):
+                self.assertIn(args, l, fn)
+                self.assertIn('"${gate[@]}"', l, fn)
+            self.assertIn('gate=(--trivy "src/$CONTEXT/.trivyignore.yaml" --hardening "src/$CONTEXT/hardening.yaml" --context "src/$CONTEXT" --context-report osv-context.json)', run, fn)
+
+    def test_run_block_fails_on_a_stale_declaration_and_on_a_context_scan_error(self):
+        r, _ = self.run_gate_block(self.STUB_CLEAN_EXIT0, hardening="mode: S\nscan:\n  not_installed:\n    - {path: gone/pnpm-lock.yaml, reason: x}\n")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gone/pnpm-lock.yaml is not a regular file", r.stdout)
+        r, _ = self.run_gate_block(self.STUB_CLEAN_EXIT0.replace("exit 0", 'case "$*" in *--all-packages*) exit 2;; esac'))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("exited 2 on the image repo's own lockfiles", r.stdout)
 
 
 # ---------------------------------------------------------------- declared build egress (KD-023)

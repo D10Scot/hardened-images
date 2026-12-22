@@ -763,7 +763,7 @@ GitHub Actions (section 10.6), so the token is the existing repository secret pa
 is the self-hosted global config: it sets one `hostRules` entry (`hostType: docker`,
 `matchHost: dhi.io`) from `process.env.DHI_USERNAME` and `process.env.DHI_TOKEN`, and
 reads nothing else from the environment. The workflow's `env-regex` lets exactly those
-two variables, `LOG_LEVEL`, `RENOVATE_REPOSITORIES` and `RENOVATE_DRY_RUN` into the
+two variables, `LOG_LEVEL` and `RENOVATE_REPOSITORIES` into the
 Renovate container, and `detectHostRulesFromEnv` is `false`. There is no Mend app, no
 Mend portal and no secret in any config file. OD-2 is superseded (section 15).
 
@@ -819,12 +819,9 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   and each is labelled `needs-review`. Renovate applies that label list over the rules', so
   an image repo's own `addLabels` do not reach a security update. It holds for both
   sources, GitHub alerts and OSV. Ordinary app patches and `dhi.io` digests automerge as
-  before. Image repos get this only when they extend a central tag that contains it; at
-  `v0.1.0`, which they extend today, a security patch of an `app` dependency that OSV or a
-  GitHub alert covers would still automerge. Mode S requires `datasource=github-tags`
-  (`scripts/scan_tools.py` `upstream`), which OSV does not map and which a GitHub alert
-  reaches only through the `actions` ecosystem, so `forward-auth-hardened` (Mode S) is not
-  affected in practice meanwhile. In the two central configs `automerge` may be on only in
+  before. Image repos get this only when they extend a central tag that contains it:
+  `v0.2.0` does, and `forward-auth-hardened` extends it (read 2026-12-21). At `v0.1.0` a
+  security patch of an `app` dependency would still automerge. In the two central configs `automerge` may be on only in
   the exact rules a test lists (the preset's base-image digest and app patch rules), at any
   depth. The `vulnerabilityAlerts` key belongs to the preset, not to an image repo's
   `renovate.json`; what C04 rejects there is in section 13. Checked in the pinned image's
@@ -864,17 +861,71 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
   `renovate.json`: all of Monday. It was `before 6am on monday`, and GitHub started the
   00:37-02:37 crons at 14:49 on 2026-12-14 and at 06:09 and 16:07 on 2026-12-21, so no
   ordinary update could be raised. A run that GitHub delays past Monday still raises none.
-- **Cadence.** `37 0-2 * * 1` (three tries on the Monday)
-  and `37 6 * * *` (daily rebases and dashboard refresh: `updateNotScheduled` defaults to
-  `true`, so existing PRs are updated outside the window while new branches wait for it).
+  The `schedule` decides, not the cron. An image repo gets this window only from a central
+  tag that contains it: the newest tag, `v0.2.0` (read 2026-12-22), still has
+  `before 6am on monday` and no `timezone` (the container runs on UTC).
+- **Cadence.** `17 0,3,6,9 * * 1` (Mondays) and `37 6 * * *` (daily rebases and dashboard refresh: `updateNotScheduled` defaults to
+  `true`, so existing PRs are updated outside the window while new ordinary branches wait for
+  it; security updates do not wait).
   Runs are serialised (`concurrency: renovate`, no cancel).
-- **Phases.** Phase 1 (first merge) sets `RENOVATE_DRY_RUN: full`: Renovate logs what it
-  would do and changes nothing. Phase 2, a separate reviewed PR, deletes that line (and
-  the test that pins it). Phase 3 moves harden-runner from `audit` to `block` after its
-  egress is sampled. Observed: dry run 50898535976 succeeded and resolved `dhi.io`
-  digests; it printed no `Would create branch` line because every update was
-  not-scheduled or pending, and the alert read got 403. Not exercised: the alert
-  permission and any write (KD-009).
+- **Scheduled runs are late (observed).** `renovate.yml`'s scheduled runs have started
+  hours after their cron time and fewer have run than were scheduled: on Monday 2026-12-14
+  one, at 14:49 UTC (then 02:36 on Tuesday), and on Monday 2026-12-21 two, at 06:09 and
+  16:07, against three Monday crons and one daily each time. Daily starts ranged from 6 to
+  about 20 hours after 06:37, taking each run as the latest cron before it (the run list
+  does not say which cron started it). The Monday crons are early so that a late start
+  still falls on Monday. That they will is not observed, and no number of crons guarantees
+  a run inside a window.
+- **Phases.** Phase 1 set `RENOVATE_DRY_RUN: full`: Renovate logged what it would do and
+  changed nothing. Phase 2 (real) removes that variable from the step and from `env-regex`,
+  and a test rejects its return, so Renovate writes. Phase 3 moves harden-runner from
+  `audit` to `block` after its egress is sampled. Observed, dry runs only: 50898535976
+  succeeded and resolved `dhi.io` digests (403 on the alerts); 50918364788 succeeded with no
+  configuration error and read the alerts of `hardened-images` (none found), while
+  `forward-auth-hardened` has alerts off. No write has been observed.
+- **First real run (expected from the pinned image and the dry-run logs, unobserved).**
+  For `hardened-images` and `forward-auth-hardened`, the two repos in the dry runs: a run
+  outside a repo's window raises its `Dependency Dashboard` issue, no ordinary branch, and a
+  pull request only for a security update (the dry run found none).
+  `hardened-images` has the all-Monday window from `main`: a run that reaches it on a Monday
+  (UTC) can open ordinary pull requests, up to the limit below; 2026-12-28 is the first
+  Monday after 2026-12-22. `forward-auth-hardened` extends `v0.2.0`, so it gets an ordinary
+  branch only when processed Monday 00:00-05:59 UTC, which none of the scheduled Monday runs
+  above met. The bump of its preset tag to a newer one is an ordinary update too, so it
+  waits for that same old window unless a person edits the tag. A dashboard checkbox
+  bypasses a window. This does not carry over to another repo: the unmerged onboarding
+  branch of `audiobookshelf-hardened` extends `v0.2.0` and commits an npm lock whose
+  `package.json` names six packages with OSV advisories (`express`, `semver` and four
+  `overrides`; osv-scanner, 2026-12-21). `v0.2.0` reads every manager, so if it is onboarded
+  on that tag, security pull requests are expected on any day. A tag with `enabledManagers`
+  (10.1) raises none for that lock (KD-029). Limits, unchanged: `prHourlyLimit` 0 (none),
+  `prConcurrentLimit` 10 per repo (`branchConcurrentLimit` unset, so also 10); security
+  updates have their own `prConcurrentLimit` 0 (none).
+- **Automerge and bot pull requests (unobserved).** Any update the preset marks
+  `automerge` can merge with no human, in every onboarded image repo: base-image digest and
+  `pinDigest` bumps and app patch bumps, security updates excepted. Each such merge
+  publishes an image from `main`. The central repo automerges nothing. In the dry run the
+  only candidate was a `dhi.io` digest bump on `forward-auth-hardened`. The App's pull
+  requests are expected to start workflows and receive repository Actions secrets (GitHub
+  withholds them from forks and Dependabot). The rulesets also carry
+  `require_extra_approval_for_unattributed_changes: true`: GitHub's API schema describes
+  that field as covering a pull request Copilot opens without a human collaborator,
+  requiring one more approval only "if a non-zero approval count is required". Whether it
+  ever holds an App's pull request here is not known.
+- **Stopping it**, fastest first:
+  1. `gh workflow disable renovate.yml --repo D10Scot/hardened-images`, then cancel a run in
+     progress (`gh run cancel <id> --repo D10Scot/hardened-images`).
+  2. Suspend the `d10scot-renovate` installation (organisation settings, GitHub Apps).
+  3. To go back to a dry run, revert the phase 2 pull request (workflow line, `env-regex`
+     and tests together), then `gh workflow enable renovate.yml --repo D10Scot/hardened-images`
+     if step 1 disabled it.
+
+  None of these cancels automerge already enabled on an open pull request. Per repo, list
+  them with `gh pr list --repo D10Scot/<repo> --json number,author,autoMergeRequest` and
+  run `gh pr merge <number> --disable-auto --repo D10Scot/<repo>`. Prefer that to closing a
+  Renovate pull request: a closed one makes Renovate skip that update. Stopping Renovate
+  does not undo a merge that already published; that needs a revert pull request in the
+  image repo.
 
 ---
 
@@ -885,7 +936,7 @@ public onboarded `D10Scot/*-hardened` repo (the discovery `fleet.yml` uses,
 | Rebuild | `build.yml` `schedule` | weekly, Mon 03:00 UTC | Runs the full pipeline from `main`, then publishes and records the reproducibility comparison (4.6). |
 | Rescan | `rescan.yml` `schedule` | weekly, Mon 05:00 UTC, plus `workflow_dispatch` | Runs section 5 and opens or closes `cve` issues. |
 | Fleet conformance | `fleet.yml` in this repo, `schedule` | weekly, Mon 04:00 UTC, plus `workflow_dispatch` | Runs C12 on this repo and C03 online, C04, C05 and C12 on every onboarded public `D10Scot/*-hardened` repo (`hardening.yaml` at the default branch root), using a read-only GitHub App token minted per target. C05 reads `templates/` at the central SHA that repo pins, from a full-history central checkout, only after the pin is 40 lowercase hex, the same in all three callers and reachable from central `main`; otherwise, or if a caller or `renovate.json` is missing, it is a finding. C03, C04 and C05 follow no symlink in the target: one at or above a file they read is a finding. Other checks can still follow one (C09 reads the ignore files through links); the fleet drops their findings. Issue bodies are truncated to stay within GitHub's limit. Opens, updates or closes one `[fleet] <repo>` issue per repo. Missing App secrets fail the run. |
-| Renovate | `renovate.yml` in this repo, `schedule` | Mon 00:37, 01:37 and 02:37 UTC (the preset's `schedule: ["* * * * 1"]`, all of Monday UTC, gates new branches), daily 06:37 UTC for rebases, plus `workflow_dispatch` | Opens bump PRs in this repo and every onboarded image repo, as the `d10scot-renovate` App (10.6). Phase 1 is dry-run. |
+| Renovate | `renovate.yml` in this repo, `schedule` | Mon 00:17, 03:17, 06:17 and 09:17 UTC, often hours late (10.6; the `schedule` window, not the cron, gates new ordinary branches), daily 06:37 UTC for rebases and security updates, plus `workflow_dispatch` | Opens bump PRs in this repo and every onboarded image repo, as the `d10scot-renovate` App (10.6). |
 
 ---
 

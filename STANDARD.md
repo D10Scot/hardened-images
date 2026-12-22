@@ -575,6 +575,33 @@ build_bases: []              # non-DHI build stages only (6.1)
 exceptions: []               # {rule: <checker id or 9.1 item>, reason: "...", expires: YYYY-MM-DD}
 ```
 
+**Go modules under egress `block`** (issue #38; documentation, no checker rule). `proxy.golang.org`
+redirects some module downloads to `storage.googleapis.com`. Do not declare that host: anyone can
+put a bucket there, and a declared host is open to every `RUN` of the job that has the network
+(`--network=none` steps are exempt). `github.com`, in the baseline, is also a host where anyone can
+publish; the gain is not adding a second one. `go.sum` verifies the content whichever route is used.
+
+- Set `GOPROXY="https://proxy.golang.org|direct"` in the build stage. The separator is a **pipe**:
+  with a comma Go falls back only on 404 or 410, with a pipe on any error, a refused redirect
+  included. Go then fetches that module from its source.
+- **Limit.** `direct` needs every host on the way to be reachable. A redirected module on a vanity
+  host such as `google.golang.org` needs that host declared in `egress.build` (and the VCS host it
+  points to, if the baseline does not have it). `github.com` is in the baseline.
+- **Download with the network, run third-party code without it.** Only the dependency downloads
+  (`go mod download`, `npm ci --ignore-scripts`) keep the network. Every later step that runs
+  third-party code uses `RUN --network=none`.
+- **`go.sum`.** Keep the default `GOSUMDB`. When a complete `go.sum` covers every download, the
+  checksum database is not contacted, so `sum.golang.org` need not be declared. With a missing
+  entry and the database unreachable, the build fails. **Exception:** a step that downloads modules
+  without a `go.sum` covering them (`go mod download <module>@<version>`, as `traefik-hardened`
+  does for its licence notices) is verified only by the database: declare `sum.golang.org`.
+
+Observed in `unpackerr-hardened` PR #1: run 50935100309 built both architectures with
+`storage.googleapis.com` refused (that run's `scan` failed for unrelated findings); run
+50934396425, the break-check, added a network call inside a `--network=none` step and failed with
+`Could not resolve host`. The vanity-host limit was seen in the traefik onboarding run 50934359726
+(`google.golang.org/api`, issue #38).
+
 ### 9.3 Smoke test under hardened flags (required, every PR and every publish)
 
 The `smoke` job builds this run line **from `hardening.yaml` only**:

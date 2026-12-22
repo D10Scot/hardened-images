@@ -265,7 +265,8 @@ Renovate runs from the central `renovate.yml` as the org-owned GitHub App `d10sc
 repository: the installation covers all `D10Scot` repositories (the owner's choice, KD-027). The repository needs its
 `renovate.json` from the template (step 4), and the `DHI_USERNAME` / `DHI_TOKEN` secrets are read from the central repo.
 Renovate writes (PLAN D4 phase 2): a new repository gets a `Dependency Dashboard` issue on the next run, and ordinary pull
-requests only when a run processes them inside the `schedule` window; security updates can come on any day (STANDARD 10.6).
+requests only when a run processes them inside the `schedule` window of the tag it extends (all of Monday UTC on `main`,
+`before 6am on monday` at `v0.2.0`); security updates can come on any day (STANDARD 10.6).
 
 One-time owner setup (once for the whole fleet, not per image). Expected outputs marked `unsampled` have not been
 observed; if one differs, stop and report it.

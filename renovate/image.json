@@ -7,7 +7,7 @@
     "helpers:pinGitHubActionDigestsToSemver",
     ":dependencyDashboard"
   ],
-  "enabledManagers": ["dockerfile", "github-actions", "custom.regex"],
+  "enabledManagers": ["dockerfile", "github-actions", "renovate-config", "custom.regex"],
   "timezone": "UTC",
   "schedule": ["* * * * 1"],
   "minimumReleaseAge": "7 days",
@@ -76,6 +76,12 @@
     {
       "description": "Extra source components never automerge",
       "matchDepTypes": ["component"],
+      "automerge": false,
+      "addLabels": ["needs-review"]
+    },
+    {
+      "description": "The preset tag in renovate.json is reviewed, in the same PR as the central SHA",
+      "matchManagers": ["renovate-config"],
       "automerge": false,
       "addLabels": ["needs-review"]
     },

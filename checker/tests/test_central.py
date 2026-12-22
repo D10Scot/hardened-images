@@ -2019,11 +2019,13 @@ PRESET_CUSTOM_MANAGERS = [
 ]
 COMPONENT_RULE = {"description": "Extra source components never automerge", "matchDepTypes": ["component"], "automerge": False,
                   "addLabels": ["needs-review"]}
+PRESET_TAG_RULE = {"description": "The preset tag in renovate.json is reviewed, in the same PR as the central SHA",
+                   "matchManagers": ["renovate-config"], "automerge": False, "addLabels": ["needs-review"]}
 MONDAY_UTC = {"schedule": ["* * * * 1"], "timezone": "UTC"}
 # Top-level values the two central configs must have; a key in the second set and not listed here must be absent.
 PINNED_TOP = {
     "renovate/image.json": {**MONDAY_UTC, "automergeType": "pr", "platformAutomerge": True,
-                            "enabledManagers": ["dockerfile", "github-actions", "custom.regex"]},
+                            "enabledManagers": ["dockerfile", "github-actions", "renovate-config", "custom.regex"]},
     "renovate.json": MONDAY_UTC,
 }
 PINNED_KEYS = frozenset({"schedule", "timezone", "automergeType", "platformAutomerge", "ignoreTests", "enabledManagers"})
@@ -2039,6 +2041,11 @@ def matching_problems(name: str, cfg: dict) -> list[str]:
         last_on = max((n for n, r in enumerate(rules) if _on(r)), default=-1)
         if [n > last_on for n, r in enumerate(rules) if _exact(r) == _exact(COMPONENT_RULE)] != [True]:
             out.append(f"{name}: no single component never-automerge rule after the last rule that turns automerge on")
+        if "renovate-config" not in cfg.get("enabledManagers", ["renovate-config"]):
+            out.append(f"{name}: enabledManagers lacks renovate-config, so the preset tag (image#vX.Y.Z) in each image repo's "
+                       "renovate.json is never bumped while the central workflow SHA moves on")
+        if [r for r in rules if r.get("matchManagers") == ["renovate-config"]] != [PRESET_TAG_RULE]:
+            out.append(f"{name}: the preset tag bump must be one rule with automerge false and needs-review")
     elif _exact(cfg.get("customManagers")) != _exact(CENTRAL_CUSTOM_MANAGERS):
         out.append(f"{name}: customManagers are not exactly the allowed ones (they decide which dependencies are `app`)")
     want = PINNED_TOP[name]
@@ -2182,6 +2189,14 @@ class CentralAutomergeIsAnExactList(unittest.TestCase):
         for edit in (lambda c: c.pop("enabledManagers"), lambda c: c["enabledManagers"].append("npm"), lambda c: c.update(enabledManagers=["npm"])):
             self.assert_flagged(edit, "top-level enabledManagers must be", names=("renovate/image.json",))
         self.assert_flagged(lambda c: c.update(enabledManagers=["github-actions"]), "top-level enabledManagers must be", names=("renovate.json",))
+
+    def test_mutation_preset_tag_no_longer_bumped_or_reviewed(self):
+        self.assert_flagged(lambda c: c["enabledManagers"].remove("renovate-config"), "the preset tag (image#vX.Y.Z)", names=("renovate/image.json",))
+
+        def rule(c):
+            return next(r for r in c["packageRules"] if r.get("matchManagers") == ["renovate-config"])
+        for edit in (lambda c: c["packageRules"].remove(rule(c)), lambda c: rule(c).pop("addLabels"), lambda c: rule(c).update(automerge=True)):
+            self.assert_flagged(edit, "the preset tag bump must be", names=("renovate/image.json",))
 
     def test_mutation_window_narrowed(self):
         for edit in ({"schedule": ["before 6am on monday"]}, {"schedule": ["* 0-5 * * 1"]}, {"schedule": ["at any time"]}, {"timezone": "Europe/London"}):

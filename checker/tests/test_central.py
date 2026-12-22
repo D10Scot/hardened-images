@@ -2215,6 +2215,11 @@ class ComponentAnnotation(unittest.TestCase):
         df = f"# renovate: datasource=github-tags depName=a/web\nARG WEB_VERSION=v2\nARG WEB_COMMIT={self.c2}\n"
         self.assertEqual(self.deps(df), [])
 
+    def test_a_commit_line_directly_below_is_taken_whatever_its_name(self):
+        # A limit, not a feature (STANDARD 10.2): RE2 has no backreference to tie X_COMMIT to X_VERSION.
+        df = f"# renovate: component datasource=github-tags depName=a/web\nARG WEB_VERSION=v2\nARG OTHER_COMMIT={self.c2}\n"
+        self.assertEqual(self.deps(df), [("component", "a/web", "v2", self.c2)])
+
     def test_the_marker_above_the_app_arg_fails_safe_as_a_component(self):
         df = "# renovate: component datasource=github-tags depName=a/app\nARG APP_VERSION=v1\n"
         self.assertEqual(self.deps(df), [("component", "a/app", "v1", None)])

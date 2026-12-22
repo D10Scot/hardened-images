@@ -700,6 +700,11 @@ ARG <NAME>_COMMIT=<40 hex>
 - The fields keep that order, contain no spaces, and the annotation sits immediately above the
   `ARG`. The `_COMMIT` line is optional, immediately below, for a source whose build checks a
   signature instead (FFmpeg). With it, Renovate writes the version and the commit together.
+- The `_COMMIT` name is not matched against the `_VERSION` name (RE2 has no backreference): the
+  line directly below a version-only component **MUST NOT** be another source's `ARG X_COMMIT`,
+  or it is taken as this component's commit.
+- `github-tags` supplies the peeled commit for an annotated tag (read in the pinned image's
+  `tags-query-adapter`; not observed in a run).
 - The word `component` is what separates the two: an unmarked `<NAME>_VERSION` is **not
   tracked**, and `scripts/scan_tools.py upstream` (6.2) still finds exactly one app
   annotation. Renovate's regex engine (RE2) has no lookahead, so "any name but `APP`" is not

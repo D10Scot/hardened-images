@@ -45,7 +45,7 @@
       # cosign is used only by the skip gate below (push events). release-assets.githubusercontent.com (the release
       # download) and tuf-repo-cdn.sigstore.dev (cosign's trust root) are the hosts verify-fixture's audit log shows
       # (run 47917357755, `endpoint called` lines of the cosign, curl and gh processes). Not yet seen under block.
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
         if: ${{ github.event_name == 'push' }}
         # A failed install (for example a host missing from the egress list) must not stop a publish: with no cosign
         # on PATH every gate verification fails and the push publishes.
@@ -197,7 +197,7 @@
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: audit
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
         with:
           cosign-release: v3.1.4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0

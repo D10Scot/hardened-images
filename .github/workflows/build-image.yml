@@ -487,7 +487,7 @@ jobs:
       - name: Upload SARIF (amd64)
         if: always() && hashFiles('sarif/trivy-amd64.sarif') != ''
         continue-on-error: true  # reporting only; fork PRs have no security-events scope
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
         with:
           sarif_file: sarif/trivy-amd64.sarif
           category: trivy-${{ inputs.image }}-amd64

@@ -43,7 +43,7 @@ env:
   REGISTRY_IMAGE: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
   # BuildKit itself, pinned so the provenance `materials` format that scan_tools buildcheck reads cannot drift
   # under us (sampled on v0.35.1, 2026-11-30). Passed to setup-buildx as driver-opts image=.
-  BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
   # sha256 of keys/dhi.pub (STANDARD 6.3 step 7). A key rotation is a reviewed PR that changes both.
   DHI_KEY_SHA256: 1d02bbccf149283ae6288d96264dcad3fb23ee1911d90324a48eab28e4cb8a5f
 
